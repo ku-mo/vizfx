@@ -138,8 +138,10 @@ impl Canvas {
 
     /// Bilinear sample in pixel coordinates, clamped at the edges.
     pub fn sample(&self, x: f32, y: f32) -> [f32; 3] {
-        let x = x.clamp(0.0, self.w as f32 - 1.001);
-        let y = y.clamp(0.0, self.h as f32 - 1.001);
+        // Clamp to the last texel exactly, so sampling the edge returns the edge
+        // value rather than a fraction of it.
+        let x = if x.is_finite() { x.clamp(0.0, self.w as f32 - 1.0) } else { 0.0 };
+        let y = if y.is_finite() { y.clamp(0.0, self.h as f32 - 1.0) } else { 0.0 };
         let x0 = x.floor() as usize;
         let y0 = y.floor() as usize;
         let x1 = (x0 + 1).min(self.w - 1);

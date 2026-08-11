@@ -1,0 +1,641 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>vizfx control</title>
+<style>
+:root {
+  --bg: #070809;
+  --panel: #0e1114;
+  --panel-2: #141920;
+  --line: #202832;
+  --text: #c6d0d8;
+  --dim: #6c7a87;
+  --accent: #56d6a0;
+  --accent-dim: #2b6e56;
+  --warn: #e0a458;
+  --bad: #e05f5f;
+  --radius: 6px;
+  --touch: 44px;
+  font-size: 15px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, "SFMono-Regular", "JetBrains Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  line-height: 1.4;
+  -webkit-text-size-adjust: 100%;
+  padding-bottom: env(safe-area-inset-bottom);
+  overflow-x: hidden;
+}
+button, input, select { font: inherit; color: inherit; }
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.skip {
+  position: absolute; left: -9999px; top: 0;
+  background: var(--panel-2); padding: .6rem 1rem; z-index: 20; border-radius: var(--radius);
+}
+.skip:focus { left: .5rem; top: .5rem; }
+
+/* ---------- header ---------- */
+header {
+  position: sticky; top: 0; z-index: 10;
+  background: linear-gradient(180deg, #0b0e12 0%, #0b0e12 78%, rgba(11,14,18,.86) 100%);
+  border-bottom: 1px solid var(--line);
+  padding: .5rem .75rem .55rem;
+  backdrop-filter: blur(6px);
+}
+.bar { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.brand {
+  font-weight: 700; letter-spacing: .16em; text-transform: uppercase;
+  color: var(--accent); font-size: .95rem;
+}
+.brand span { color: var(--dim); font-weight: 400; letter-spacing: .08em; }
+.status { display: flex; align-items: center; gap: .4rem; font-size: .78rem; color: var(--dim); }
+.dot {
+  width: .6rem; height: .6rem; border-radius: 50%; background: var(--dim);
+  box-shadow: 0 0 0 0 rgba(86,214,160,.5);
+}
+.status[data-s="live"] .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.status[data-s="wait"] .dot { background: var(--warn); }
+.status[data-s="down"] .dot { background: var(--bad); }
+.spacer { flex: 1 1 auto; }
+
+/* ---------- telemetry ---------- */
+.tele {
+  display: flex; align-items: center; gap: .9rem; flex-wrap: wrap;
+  margin-top: .5rem; font-size: .78rem; color: var(--dim);
+}
+.stat { display: flex; align-items: baseline; gap: .35rem; }
+.stat b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; font-size: .92rem; }
+.beat {
+  width: 1.5rem; height: 1.5rem; border-radius: 50%;
+  border: 1px solid var(--line); background: #10161c;
+  transform: scale(1); will-change: opacity, transform;
+}
+.meters { display: flex; align-items: center; gap: .5rem; flex: 1 1 260px; min-width: 200px; }
+.meter { flex: 1 1 auto; }
+.meter .cap { display: block; font-size: .62rem; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+.track {
+  height: .5rem; background: #10161c; border: 1px solid var(--line);
+  border-radius: 3px; overflow: hidden;
+}
+.fill { height: 100%; width: 0%; background: var(--accent-dim); will-change: width; }
+.fill.hot { background: var(--accent); }
+.meter.rms { flex: 2 1 120px; }
+.meter.rms .fill { background: linear-gradient(90deg, var(--accent-dim), var(--accent)); }
+
+/* ---------- toolbar ---------- */
+.tools {
+  display: flex; gap: .4rem; flex-wrap: wrap; align-items: center;
+  padding: .5rem .75rem; border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.tools .grp { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+button, select, input[type=text], input[type=number] {
+  background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+  border-radius: var(--radius); padding: .4rem .6rem; min-height: var(--touch);
+}
+button { cursor: pointer; min-width: var(--touch); }
+button:hover { border-color: var(--accent-dim); }
+button:active { background: #1b232c; }
+button.primary { border-color: var(--accent-dim); color: var(--accent); }
+button.danger:hover { border-color: var(--bad); color: var(--bad); }
+input[type=text] { min-width: 8rem; flex: 1 1 8rem; }
+select { max-width: 14rem; }
+.hint { font-size: .72rem; color: var(--dim); }
+
+/* ---------- groups ---------- */
+main { padding: .75rem; }
+.grid {
+  display: grid; gap: .75rem;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  align-items: start;
+}
+details.group {
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  overflow: hidden;
+}
+details.group > summary {
+  cursor: pointer; list-style: none; padding: .7rem .75rem;
+  font-size: .78rem; letter-spacing: .14em; text-transform: uppercase; color: var(--accent);
+  display: flex; align-items: center; gap: .5rem; min-height: var(--touch);
+  user-select: none;
+}
+details.group > summary::-webkit-details-marker { display: none; }
+details.group > summary::before { content: "+"; color: var(--dim); width: 1ch; }
+details.group[open] > summary::before { content: "\2212"; }
+details.group > summary:hover { background: var(--panel-2); }
+.body { padding: .25rem .75rem .75rem; }
+
+/* ---------- controls ---------- */
+.ctl { padding: .5rem 0; border-top: 1px solid #171d24; }
+.ctl:first-child { border-top: 0; }
+.ctl-head { display: flex; align-items: center; gap: .5rem; }
+.ctl-head label { flex: 1 1 auto; font-size: .82rem; color: var(--text); }
+input[type=number] {
+  width: 6.2rem; text-align: right; font-variant-numeric: tabular-nums;
+  padding: .25rem .4rem; min-height: 2rem;
+}
+input[type=range] {
+  -webkit-appearance: none; appearance: none;
+  width: 100%; background: transparent; margin: .55rem 0 .1rem; height: 1.6rem;
+}
+input[type=range]::-webkit-slider-runnable-track {
+  height: .4rem; background: #10161c; border: 1px solid var(--line); border-radius: 3px;
+}
+input[type=range]::-moz-range-track {
+  height: .4rem; background: #10161c; border: 1px solid var(--line); border-radius: 3px;
+}
+input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 1.35rem; height: 1.35rem; margin-top: -.52rem;
+  border-radius: 50%; background: var(--accent); border: 2px solid #06110c;
+  box-shadow: 0 0 0 1px var(--accent-dim);
+}
+input[type=range]::-moz-range-thumb {
+  width: 1.35rem; height: 1.35rem; border-radius: 50%;
+  background: var(--accent); border: 2px solid #06110c;
+}
+.seg { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .45rem; }
+.seg label {
+  flex: 1 1 auto; text-align: center; font-size: .78rem;
+  padding: .45rem .5rem; min-height: 2.2rem; display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2);
+  cursor: pointer; color: var(--dim);
+}
+.seg input { position: absolute; opacity: 0; width: 0; height: 0; }
+.seg input:checked + span { color: var(--bg); }
+.seg label:has(input:checked) { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+.seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch { display: flex; align-items: center; gap: .6rem; cursor: pointer; min-height: 2.2rem; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch .knob {
+  width: 2.6rem; height: 1.45rem; border-radius: 1rem; background: #10161c;
+  border: 1px solid var(--line); position: relative; flex: 0 0 auto; transition: background .12s;
+}
+.switch .knob::after {
+  content: ""; position: absolute; top: .17rem; left: .2rem;
+  width: 1rem; height: 1rem; border-radius: 50%; background: var(--dim); transition: transform .12s, background .12s;
+}
+.switch input:checked + .knob { background: var(--accent-dim); border-color: var(--accent-dim); }
+.switch input:checked + .knob::after { transform: translateX(1.13rem); background: var(--accent); }
+.switch input:focus-visible + .knob { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ctl.held .ctl-head label { color: var(--accent); }
+
+footer { padding: 0 .75rem 1.5rem; color: var(--dim); font-size: .72rem; }
+
+@media (max-width: 520px) {
+  :root { font-size: 16px; }
+  main { padding: .5rem; }
+  .grid { grid-template-columns: 1fr; }
+  .tools input[type=text] { flex: 1 1 100%; }
+  .meters { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#controls">Skip to controls</a>
+
+<header>
+  <div class="bar">
+    <div class="brand">vizfx <span>control</span></div>
+    <div class="status" id="status" data-s="wait" role="status" aria-live="polite">
+      <span class="dot" aria-hidden="true"></span><span id="statusText">connecting</span>
+    </div>
+    <div class="spacer"></div>
+    <div class="stat"><span>fps</span><b id="fps">--</b></div>
+    <div class="stat"><span>bpm</span><b id="bpm">--</b></div>
+    <div class="beat" id="beat" title="beat" aria-hidden="true"></div>
+  </div>
+  <div class="tele">
+    <div class="meters" id="meters"></div>
+  </div>
+</header>
+
+<div class="tools">
+  <div class="grp">
+    <label class="hint" for="presetList">preset</label>
+    <select id="presetList" aria-label="Saved presets"><option value="">(none saved)</option></select>
+    <button id="presetLoad" type="button">Load</button>
+    <button id="presetDelete" type="button" class="danger">Delete</button>
+  </div>
+  <div class="grp" style="flex:1 1 14rem">
+    <input type="text" id="presetName" placeholder="new preset name" aria-label="New preset name" maxlength="64">
+    <button id="presetSave" type="button" class="primary">Save</button>
+  </div>
+  <div class="spacer"></div>
+  <button id="resetBtn" type="button">Reset defaults</button>
+</div>
+
+<main>
+  <div class="grid" id="controls" tabindex="-1"></div>
+</main>
+<footer id="foot">loading schema&hellip;</footer>
+
+<script>
+"use strict";
+(function () {
+  // -------------------------------------------------------------------------
+  // Small helpers
+  // -------------------------------------------------------------------------
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, txt) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (txt !== undefined) n.textContent = txt;
+    return n;
+  };
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+
+  // Decimals implied by a schema step, so 0.002 doesn't render as 0.
+  function decimalsFor(step) {
+    if (!isFinite(step) || step <= 0) return 2;
+    const d = Math.ceil(-Math.log10(step));
+    return clamp(isFinite(d) ? d : 2, 0, 4);
+  }
+  const fmt = (v, step) => Number(v).toFixed(decimalsFor(step));
+
+  // -------------------------------------------------------------------------
+  // State
+  // -------------------------------------------------------------------------
+  const controls = new Map();   // key -> { set(value), spec }
+  const pending = {};           // key -> value queued for the next frame
+  const editedAt = new Map();   // key -> timestamp of the last local edit
+  const dragging = new Set();   // keys with an input currently grabbed/focused
+  let pendingDirty = false;
+  let latest = null;            // most recent telemetry message
+  let ws = null;
+  let backoff = 300;
+  let closedByUs = false;
+
+  // A control the user is touching must never be yanked back by an echo of the
+  // server's authoritative state; the grace window covers the round trip after
+  // they let go.
+  const GRACE_MS = 500;
+  const isBusy = (key) =>
+    dragging.has(key) || (performance.now() - (editedAt.get(key) || -1e9)) < GRACE_MS;
+
+  // -------------------------------------------------------------------------
+  // Transport
+  // -------------------------------------------------------------------------
+  function setStatus(s, text) {
+    const n = $("status");
+    n.dataset.s = s;
+    $("statusText").textContent = text;
+  }
+
+  function connect() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    let sock;
+    try {
+      sock = new WebSocket(proto + "//" + location.host + "/ws");
+    } catch (e) {
+      scheduleReconnect();
+      return;
+    }
+    ws = sock;
+    sock.onopen = () => {
+      backoff = 300;
+      setStatus("live", "live");
+    };
+    sock.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === "state" && msg.params) applyState(msg.params);
+      else if (msg.type === "telemetry") latest = msg;
+    };
+    sock.onclose = () => {
+      if (ws === sock) ws = null;
+      if (closedByUs) return;
+      setStatus("down", "reconnecting");
+      scheduleReconnect();
+    };
+    sock.onerror = () => { try { sock.close(); } catch (e) {} };
+  }
+
+  function scheduleReconnect() {
+    const wait = backoff + Math.random() * 200;
+    backoff = Math.min(backoff * 2, 8000);
+    setTimeout(connect, wait);
+  }
+
+  // Coalesce to one message per animation frame: dragging a slider fires input
+  // events far faster than the visualizer can use them.
+  function queue(key, value) {
+    pending[key] = value;
+    editedAt.set(key, performance.now());
+    if (pendingDirty) return;
+    pendingDirty = true;
+    requestAnimationFrame(flush);
+  }
+
+  function flush() {
+    pendingDirty = false;
+    const patch = {};
+    let n = 0;
+    for (const k in pending) { patch[k] = pending[k]; delete pending[k]; n++; }
+    if (!n) return;
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: "patch", params: patch }));
+    } else {
+      // Socket down: the REST path keeps the controls usable while reconnecting.
+      fetch("/api/params", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch),
+      }).then((r) => r.json()).then(applyState).catch(() => {});
+    }
+  }
+
+  function post(url, body) {
+    return fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Control construction — everything below is driven by /api/schema alone.
+  // -------------------------------------------------------------------------
+  function markBusy(key, row, on) {
+    if (on) dragging.add(key); else dragging.delete(key);
+    editedAt.set(key, performance.now());
+    row.classList.toggle("held", on);
+  }
+
+  function buildFloat(spec, row) {
+    const min = Number(spec.min), max = Number(spec.max), step = Number(spec.step);
+    const id = "c-" + spec.key;
+    const head = el("div", "ctl-head");
+    const label = el("label", null, spec.label);
+    label.htmlFor = id;
+    const num = document.createElement("input");
+    num.type = "number";
+    num.min = min; num.max = max; num.step = step;
+    num.setAttribute("aria-label", spec.label + " value");
+    const range = document.createElement("input");
+    range.type = "range";
+    range.id = id;
+    range.min = min; range.max = max; range.step = step;
+    head.append(label, num);
+    row.append(head, range);
+
+    const send = (raw) => {
+      const v = clamp(Number(raw), min, max);
+      if (!isFinite(v)) return;
+      queue(spec.key, v);
+    };
+    range.addEventListener("input", () => { num.value = fmt(range.value, step); send(range.value); });
+    num.addEventListener("input", () => { range.value = num.value; send(num.value); });
+    // change fires on commit (blur / Enter) and normalises whatever was typed.
+    num.addEventListener("change", () => { num.value = fmt(clamp(Number(num.value) || 0, min, max), step); });
+
+    for (const n of [range, num]) {
+      n.addEventListener("pointerdown", () => markBusy(spec.key, row, true));
+      n.addEventListener("focus", () => markBusy(spec.key, row, true));
+      n.addEventListener("pointerup", () => markBusy(spec.key, row, false));
+      n.addEventListener("pointercancel", () => markBusy(spec.key, row, false));
+      n.addEventListener("blur", () => markBusy(spec.key, row, false));
+    }
+
+    return (v) => { range.value = v; num.value = fmt(v, step); };
+  }
+
+  function buildBool(spec, row) {
+    const wrap = el("label", "switch");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    const knob = el("span", "knob");
+    const text = el("span", null, spec.label);
+    wrap.append(box, knob, text);
+    row.append(wrap);
+    box.addEventListener("change", () => queue(spec.key, box.checked));
+    box.addEventListener("focus", () => markBusy(spec.key, row, true));
+    box.addEventListener("blur", () => markBusy(spec.key, row, false));
+    return (v) => { box.checked = !!v; };
+  }
+
+  function buildEnum(spec, row) {
+    const head = el("div", "ctl-head");
+    head.append(el("label", null, spec.label));
+    const seg = el("div", "seg");
+    seg.setAttribute("role", "radiogroup");
+    seg.setAttribute("aria-label", spec.label);
+    const inputs = [];
+    (spec.options || []).forEach((opt) => {
+      const lab = el("label");
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "r-" + spec.key;
+      radio.value = opt;
+      lab.append(radio, el("span", null, opt));
+      seg.append(lab);
+      inputs.push(radio);
+      radio.addEventListener("change", () => { if (radio.checked) queue(spec.key, opt); });
+      radio.addEventListener("focus", () => markBusy(spec.key, row, true));
+      radio.addEventListener("blur", () => markBusy(spec.key, row, false));
+    });
+    row.append(head, seg);
+    return (v) => { inputs.forEach((r) => { r.checked = (r.value === v); }); };
+  }
+
+  function buildControls(schema) {
+    const grid = $("controls");
+    grid.textContent = "";
+    const groups = new Map();  // preserve schema order
+    schema.forEach((spec) => {
+      const name = spec.group || "Other";
+      if (!groups.has(name)) {
+        const d = el("details", "group");
+        d.open = true;
+        d.append(el("summary", null, name));
+        const body = el("div", "body");
+        d.append(body);
+        grid.append(d);
+        groups.set(name, body);
+      }
+      const row = el("div", "ctl");
+      let setter = null;
+      if (spec.type === "float") setter = buildFloat(spec, row);
+      else if (spec.type === "bool") setter = buildBool(spec, row);
+      else if (spec.type === "enum") setter = buildEnum(spec, row);
+      else return;  // unknown kind: skip rather than render something broken
+      groups.get(name).append(row);
+      controls.set(spec.key, setter);
+    });
+    $("foot").textContent = schema.length + " parameters · " + groups.size + " groups";
+  }
+
+  // Authoritative state from the server (our own edits, another tab, or the TUI).
+  function applyState(params) {
+    if (!params) return;
+    controls.forEach((set, key) => {
+      if (key in params && !isBusy(key)) set(params[key]);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Meters — one rAF loop, never a DOM write per message.
+  // -------------------------------------------------------------------------
+  const METERS = [
+    { id: "rms", cap: "rms", cls: "rms" },
+    { id: "sub", cap: "sub" },
+    { id: "bass", cap: "bass" },
+    { id: "mid", cap: "mid" },
+    { id: "treble", cap: "trb" },
+  ];
+  const fills = {};
+  const shown = {};
+  function buildMeters() {
+    const host = $("meters");
+    METERS.forEach((m) => {
+      const box = el("div", "meter" + (m.cls ? " " + m.cls : ""));
+      box.append(el("span", "cap", m.cap));
+      const track = el("div", "track");
+      const fill = el("div", "fill");
+      track.append(fill);
+      box.append(track);
+      host.append(box);
+      fills[m.id] = fill;
+      shown[m.id] = 0;
+    });
+  }
+
+  let beatGlow = 0;
+  let lastFps = "";
+  let lastBpm = "";
+  function tick() {
+    const t = latest;
+    if (t) {
+      const a = t.audio || {};
+      const b = a.bands || {};
+      const target = {
+        rms: a.rms || 0, sub: b.sub || 0, bass: b.bass || 0, mid: b.mid || 0, treble: b.treble || 0,
+      };
+      for (const k in fills) {
+        // Exponential approach: telemetry lands at 10Hz, the display runs at 60.
+        shown[k] += (clamp(target[k], 0, 1) - shown[k]) * 0.25;
+        const pct = (shown[k] * 100).toFixed(1) + "%";
+        const f = fills[k];
+        if (f.style.width !== pct) f.style.width = pct;
+        f.classList.toggle("hot", shown[k] > 0.72);
+      }
+      const fpsTxt = (t.fps || 0).toFixed(0);
+      if (fpsTxt !== lastFps) { $("fps").textContent = fpsTxt; lastFps = fpsTxt; }
+      const bpmTxt = a.bpm > 1 ? a.bpm.toFixed(0) : "--";
+      if (bpmTxt !== lastBpm) { $("bpm").textContent = bpmTxt; lastBpm = bpmTxt; }
+      if (a.beat) { beatGlow = 1; latest = Object.assign({}, t, { audio: Object.assign({}, a, { beat: false }) }); }
+    }
+    if (beatGlow > 0.001) {
+      const n = $("beat");
+      n.style.background = "rgba(86,214,160," + beatGlow.toFixed(3) + ")";
+      n.style.transform = "scale(" + (1 + beatGlow * 0.22).toFixed(3) + ")";
+      beatGlow *= 0.86;
+      if (beatGlow <= 0.001) { n.style.background = ""; n.style.transform = ""; }
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // -------------------------------------------------------------------------
+  // Presets
+  // -------------------------------------------------------------------------
+  function renderPresets(names) {
+    const sel = $("presetList");
+    const keep = sel.value;
+    sel.textContent = "";
+    if (!names || !names.length) {
+      const o = document.createElement("option");
+      o.value = ""; o.textContent = "(none saved)";
+      sel.append(o);
+      return;
+    }
+    names.forEach((n) => {
+      const o = document.createElement("option");
+      o.value = n; o.textContent = n;
+      sel.append(o);
+    });
+    if (names.indexOf(keep) >= 0) sel.value = keep;
+  }
+
+  function loadPresetList() {
+    fetch("/api/presets").then((r) => r.json()).then(renderPresets).catch(() => {});
+  }
+
+  function wireTools() {
+    $("presetSave").addEventListener("click", () => {
+      const name = ($("presetName").value || $("presetList").value || "").trim();
+      if (!name) { $("presetName").focus(); return; }
+      post("/api/preset/save", { name })
+        .then((r) => (r.ok ? r.json() : Promise.reject()))
+        .then((names) => { renderPresets(names); $("presetList").value = name; $("presetName").value = ""; })
+        .catch(() => {});
+    });
+    $("presetLoad").addEventListener("click", () => {
+      const name = $("presetList").value;
+      if (!name) return;
+      post("/api/preset/load", { name })
+        .then((r) => (r.ok ? r.json() : Promise.reject()))
+        .then((p) => { editedAt.clear(); applyState(p); })
+        .catch(() => {});
+    });
+    $("presetDelete").addEventListener("click", () => {
+      const name = $("presetList").value;
+      if (!name) return;
+      fetch("/api/preset/" + encodeURIComponent(name), { method: "DELETE" })
+        .then((r) => (r.ok ? r.json() : Promise.reject()))
+        .then(renderPresets)
+        .catch(() => {});
+    });
+    $("resetBtn").addEventListener("click", () => {
+      post("/api/reset")
+        .then((r) => r.json())
+        .then((p) => { editedAt.clear(); dragging.clear(); applyState(p); })
+        .catch(() => {});
+    });
+    window.addEventListener("beforeunload", () => {
+      closedByUs = true;
+      if (ws) try { ws.close(); } catch (e) {}
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Boot
+  // -------------------------------------------------------------------------
+  function boot() {
+    buildMeters();
+    wireTools();
+    requestAnimationFrame(tick);
+    fetch("/api/schema")
+      .then((r) => r.json())
+      .then((schema) => {
+        buildControls(schema);
+        return fetch("/api/params").then((r) => r.json());
+      })
+      .then(applyState)
+      .then(() => { connect(); loadPresetList(); })
+      .catch(() => {
+        setStatus("down", "no server");
+        $("foot").textContent = "could not reach the visualizer";
+        scheduleReconnect();
+      });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>

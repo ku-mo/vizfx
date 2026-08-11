@@ -247,14 +247,22 @@ impl Params {
         let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(&*self) else {
             return;
         };
+        // serde_json encodes NaN/Infinity as `null`, so a non-finite field shows up
+        // here as a missing number rather than an out-of-range one. Both cases fall
+        // back to the default for that key.
+        let defaults = serde_json::to_value(Params::default()).ok();
+        let default_of = |key: &str| -> Option<f32> {
+            defaults.as_ref()?.get(key)?.as_f64().map(|v| v as f32)
+        };
         for spec in SCHEMA {
             match &spec.kind {
                 ParamKind::Float { min, max, .. } => {
-                    if let Some(x) = map.get(spec.key).and_then(|v| v.as_f64()) {
-                        let c = (x as f32).clamp(*min, *max);
-                        let c = if c.is_finite() { c } else { *min };
-                        map.insert(spec.key.into(), serde_json::json!(c));
-                    }
+                    let raw = map.get(spec.key).and_then(|v| v.as_f64()).map(|v| v as f32);
+                    let c = match raw {
+                        Some(x) if x.is_finite() => x.clamp(*min, *max),
+                        _ => default_of(spec.key).unwrap_or(*min).clamp(*min, *max),
+                    };
+                    map.insert(spec.key.into(), serde_json::json!(c));
                 }
                 ParamKind::Enum { options } => {
                     let ok = map

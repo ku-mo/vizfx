@@ -1,8 +1,317 @@
-//! STUB — owned by the render agent. Replaced with the kitty graphics protocol emitter.
+//! Kitty graphics protocol emitter and terminal geometry.
+//!
+//! Frames go out as `a=T` direct transmissions of raw 24-bit RGB. Every escape
+//! carries `q=2`: without it the terminal answers each transmission with an
+//! `OK` response on stdin, which crossterm then reads as garbage key events and
+//! the keyboard stops working.
+//!
+//! Two image ids are used alternately and the previous one is deleted right
+//! after the new one lands. Reusing a single id makes the terminal free and
+//! reallocate the same image every frame (visible flicker), and never deleting
+//! makes its image store grow without bound.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use std::io::Write;
+use std::sync::OnceLock;
 
-/// Delete every image this process placed. Called on teardown.
-pub fn delete_all(_out: &mut dyn Write) -> std::io::Result<()> { Ok(()) }
+/// Maximum base64 payload per escape, from the protocol spec.
+pub const CHUNK: usize = 4096;
+/// 3072 raw bytes encode to exactly 4096 base64 chars with no padding, so every
+/// chunk but the last is exactly at the limit.
+const CHUNK_IN: usize = CHUNK / 4 * 3;
 
-/// Terminal cell size in pixels, queried from the terminal. None if unknown.
-pub fn cell_size() -> Option<(u16, u16)> { None }
+/// The two image ids we alternate between. Arbitrary, but high enough that they
+/// are unlikely to collide with another program sharing the terminal.
+pub const IMAGE_IDS: [u32; 2] = [0x7A_F0_01, 0x7A_F0_02];
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TermSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub xpixel: u16,
+    pub ypixel: u16,
+}
+
+/// Terminal geometry from `TIOCGWINSZ`. Many terminals report zero pixel sizes;
+/// those fields are passed through as-is and interpreted by the caller.
+pub fn term_size() -> Option<TermSize> {
+    #[cfg(unix)]
+    {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: `ws` is a correctly typed, fully initialized winsize and the
+        // request is the matching one for that struct.
+        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+        if rc != 0 || ws.ws_col == 0 || ws.ws_row == 0 {
+            return None;
+        }
+        Some(TermSize {
+            cols: ws.ws_col,
+            rows: ws.ws_row,
+            xpixel: ws.ws_xpixel,
+            ypixel: ws.ws_ypixel,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Cell size in pixels. `None` when the terminal reports no pixel geometry —
+/// callers fall back to a nominal 8×16.
+pub fn cell_size() -> Option<(u16, u16)> {
+    let ts = term_size()?;
+    if ts.xpixel == 0 || ts.ypixel == 0 {
+        return None;
+    }
+    let w = ts.xpixel / ts.cols;
+    let h = ts.ypixel / ts.rows;
+    if w == 0 || h == 0 { None } else { Some((w, h)) }
+}
+
+/// Whether to use the graphics protocol at all.
+///
+/// There is a protocol query for this, but it needs a response read off stdin,
+/// which races with the input handling. Sniffing the environment is good enough
+/// and never blocks. `VIZFX_KITTY=0/1` forces the decision either way.
+pub fn supported() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| {
+        if let Ok(v) = std::env::var("VIZFX_KITTY") {
+            return v != "0" && !v.eq_ignore_ascii_case("false");
+        }
+        let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+        let prog = std::env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+        let named = |s: &str| {
+            // ghostty and wezterm implement the same protocol.
+            s.contains("kitty") || s.contains("ghostty") || s.contains("wezterm")
+        };
+        named(&term) || named(&prog) || std::env::var_os("KITTY_WINDOW_ID").is_some()
+    })
+}
+
+/// Delete every image and placement this process created. Used on teardown.
+pub fn delete_all(out: &mut dyn Write) -> std::io::Result<()> {
+    out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\")
+}
+
+/// Queue a delete of one image id (frees the terminal's copy of the pixels).
+pub fn delete_image(dst: &mut Vec<u8>, id: u32) {
+    dst.extend_from_slice(b"\x1b_Ga=d,d=I,i=");
+    push_u32(dst, id);
+    dst.extend_from_slice(b",q=2\x1b\\");
+}
+
+fn push_u32(dst: &mut Vec<u8>, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    dst.extend_from_slice(&tmp[i..]);
+}
+
+/// Append a full frame transmission to `dst`: cursor home, then the chunked
+/// `a=T` escapes.
+///
+/// `w`/`h` are pixel dimensions of `rgb` (which must be `w*h*3` bytes) and
+/// `cols`/`rows` the cell rectangle to scale it into.
+pub fn frame(dst: &mut Vec<u8>, rgb: &[u8], w: usize, h: usize, cols: u16, rows: u16, id: u32) {
+    let need = w.saturating_mul(h).saturating_mul(3);
+    if need == 0 || rgb.len() < need {
+        return;
+    }
+    let data = &rgb[..need];
+
+    // Home the cursor so the image lands at the top-left of the screen.
+    dst.extend_from_slice(b"\x1b[H");
+
+    let chunks = data.len().div_ceil(CHUNK_IN);
+    for (i, part) in data.chunks(CHUNK_IN).enumerate() {
+        let last = i + 1 == chunks;
+        if i == 0 {
+            // z=-1 keeps the image below text so the HUD stays readable;
+            // C=1 stops the cursor from moving, which otherwise scrolls the
+            // screen when the image reaches the last row.
+            dst.extend_from_slice(b"\x1b_Ga=T,f=24,s=");
+            push_u32(dst, w as u32);
+            dst.extend_from_slice(b",v=");
+            push_u32(dst, h as u32);
+            dst.extend_from_slice(b",c=");
+            push_u32(dst, cols.max(1) as u32);
+            dst.extend_from_slice(b",r=");
+            push_u32(dst, rows.max(1) as u32);
+            dst.extend_from_slice(b",i=");
+            push_u32(dst, id);
+            dst.extend_from_slice(b",z=-1,C=1,q=2,m=");
+        } else {
+            dst.extend_from_slice(b"\x1b_Gm=");
+        }
+        dst.push(if last { b'0' } else { b'1' });
+        dst.push(b';');
+
+        // Encode straight into the output buffer — the frame is several
+        // megabytes and a staging copy of it is measurable at 60fps.
+        let at = dst.len();
+        let n = base64::encoded_len(part.len(), true).unwrap_or(0);
+        dst.resize(at + n, 0);
+        match STANDARD.encode_slice(part, &mut dst[at..]) {
+            Ok(written) => dst.truncate(at + written),
+            // Cannot happen: the buffer was sized by `encoded_len`. Emitting a
+            // short frame beats panicking in the render loop.
+            Err(_) => dst.truncate(at),
+        }
+        dst.extend_from_slice(b"\x1b\\");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Walk `\x1b_G<keys>;<payload>\x1b\\` blocks out of an escape stream.
+    fn parse(stream: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 3 < stream.len() {
+            if &stream[i..i + 3] != b"\x1b_G" {
+                i += 1;
+                continue;
+            }
+            let start = i + 3;
+            let semi = start + stream[start..].iter().position(|b| *b == b';').unwrap_or(0);
+            let end = start
+                + stream[start..]
+                    .windows(2)
+                    .position(|w| w == b"\x1b\\")
+                    .expect("unterminated escape");
+            let keys = String::from_utf8_lossy(&stream[start..semi]).into_owned();
+            let payload = stream[semi + 1..end].to_vec();
+            out.push((keys, payload));
+            i = end + 2;
+        }
+        out
+    }
+
+    fn rgb(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 37 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn single_chunk_frame_round_trips() {
+        let (w, h) = (16, 16);
+        let data = rgb(w * h * 3);
+        let mut dst = Vec::new();
+        frame(&mut dst, &data, w, h, 8, 4, IMAGE_IDS[0]);
+        assert!(dst.starts_with(b"\x1b[H"), "cursor is not homed first");
+        let blocks = parse(&dst);
+        assert_eq!(blocks.len(), 1);
+        let (keys, payload) = &blocks[0];
+        assert!(keys.contains("a=T"), "{keys}");
+        assert!(keys.contains("f=24"), "{keys}");
+        assert!(keys.contains("s=16"), "{keys}");
+        assert!(keys.contains("v=16"), "{keys}");
+        assert!(keys.contains("c=8"), "{keys}");
+        assert!(keys.contains("r=4"), "{keys}");
+        assert!(keys.contains("q=2"), "{keys}");
+        assert!(keys.contains(&format!("i={}", IMAGE_IDS[0])), "{keys}");
+        assert!(keys.ends_with("m=0"), "single chunk must be final: {keys}");
+        assert_eq!(STANDARD.decode(payload).expect("valid base64"), data);
+    }
+
+    #[test]
+    fn large_frame_chunks_at_exactly_4096() {
+        // 320×200 → 192000 bytes → 256000 base64 chars → 62 full chunks + a
+        // 2048-char remainder, so this exercises both the exact-limit path and
+        // a short final chunk.
+        let (w, h) = (320, 200);
+        let data = rgb(w * h * 3);
+        let mut dst = Vec::new();
+        frame(&mut dst, &data, w, h, 40, 25, IMAGE_IDS[1]);
+        let blocks = parse(&dst);
+        assert_eq!(blocks.len(), (w * h * 3).div_ceil(CHUNK_IN));
+
+        let mut joined = Vec::new();
+        for (i, (keys, payload)) in blocks.iter().enumerate() {
+            let last = i + 1 == blocks.len();
+            assert!(payload.len() <= CHUNK, "chunk {i} is {} bytes", payload.len());
+            if !last {
+                assert_eq!(payload.len(), CHUNK, "chunk {i} is not full");
+                assert!(keys.ends_with("m=1"), "chunk {i}: {keys}");
+            } else {
+                assert!(keys.ends_with("m=0"), "final chunk: {keys}");
+            }
+            if i > 0 {
+                assert_eq!(keys, if last { "m=0" } else { "m=1" }, "continuations carry only m");
+            }
+            joined.extend_from_slice(payload);
+        }
+        assert_eq!(STANDARD.decode(&joined).expect("valid base64"), data);
+    }
+
+    #[test]
+    fn payload_that_divides_evenly_still_ends_with_m0() {
+        // Exactly two full chunks of input.
+        let n = CHUNK_IN * 2;
+        let data = rgb(n);
+        let mut dst = Vec::new();
+        frame(&mut dst, &data, n / 3, 1, 80, 24, IMAGE_IDS[0]);
+        let blocks = parse(&dst);
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].0.ends_with("m=1"));
+        assert_eq!(blocks[1].0, "m=0");
+        assert_eq!(blocks[1].1.len(), CHUNK);
+        let joined: Vec<u8> =
+            blocks.iter().flat_map(|(_, p)| p.iter().copied()).collect();
+        assert_eq!(STANDARD.decode(&joined).expect("valid base64"), data);
+    }
+
+    #[test]
+    fn short_or_empty_input_emits_nothing() {
+        let mut dst = Vec::new();
+        frame(&mut dst, &[], 0, 0, 80, 24, 1);
+        assert!(dst.is_empty());
+        frame(&mut dst, &[1, 2, 3], 8, 8, 80, 24, 1);
+        assert!(dst.is_empty(), "must not read past the end of a short buffer");
+    }
+
+    #[test]
+    fn delete_escapes_are_well_formed() {
+        let mut dst = Vec::new();
+        delete_image(&mut dst, 1234);
+        assert_eq!(dst, b"\x1b_Ga=d,d=I,i=1234,q=2\x1b\\");
+        let mut out = Vec::new();
+        delete_all(&mut out).expect("write to Vec");
+        assert!(out.starts_with(b"\x1b_Ga=d,d=A"), "{out:?}");
+        assert!(out.ends_with(b"\x1b\\"));
+    }
+
+    #[test]
+    fn push_u32_matches_display() {
+        for v in [0u32, 7, 10, 99, 100, 4_294_967_295] {
+            let mut d = Vec::new();
+            push_u32(&mut d, v);
+            assert_eq!(String::from_utf8_lossy(&d), v.to_string());
+        }
+    }
+
+    #[test]
+    fn image_ids_are_distinct() {
+        assert_ne!(IMAGE_IDS[0], IMAGE_IDS[1]);
+    }
+
+    #[test]
+    fn term_size_and_cell_size_do_not_panic() {
+        // Under a test harness stdout is usually a pipe, so this is normally
+        // None; the point is that it never panics or blocks.
+        let _ = term_size();
+        let _ = cell_size();
+        let _ = supported();
+    }
+}

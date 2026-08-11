@@ -1,0 +1,77 @@
+# vizfx
+
+A terminal music visualizer. Reacts to whatever your system is playing, renders dithered
+gas flows and particle swarms through the kitty graphics protocol, and exposes every knob
+over a local web UI so you can tune it live from another window — or your phone.
+
+```
+                    ░░▒▒▓▓██▓▓▒▒░░
+                  ░▒▓███▓▒░   ░▒▓█▓▒
+                 ▒▓██▓▒░        ░▒▓█
+                   ░▒▓▓▒░    ░▒▓▓▒
+```
+
+## Requirements
+
+- Linux with PipeWire (or PulseAudio)
+- A terminal supporting the kitty graphics protocol — kitty, ghostty, or WezTerm.
+  Other terminals fall back to truecolor half-blocks automatically.
+- Rust (2024 edition)
+
+## Run
+
+```sh
+cargo run --release
+```
+
+Then open <http://127.0.0.1:7777> for the control panel.
+
+Audio capture attaches to your default output sink's monitor, so it picks up whatever is
+playing — Spotify, a browser tab, anything — with no per-app setup. Override the web port
+with `VIZFX_PORT`.
+
+## Modes
+
+| Mode | Key | What it is |
+|---|---|---|
+| `fluid` | `1` | Semi-Lagrangian fluid sim. Bass injects density at the base, treble adds vorticity so the gas curls and shreds. |
+| `particles` | `2` | Up to 100k particles in a curl-noise field, chasing a moving strange attractor. Transients trigger bursts. |
+| `crt` | `3` | Spectrum bars, vectorscope, radial scope, and oscilloscope, quantized hard with beat-synced glitching. |
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `q` / `Esc` | quit |
+| `space` | pause |
+| `1` `2` `3` | switch mode |
+| `tab` | cycle palette |
+| `d` | cycle dither kernel |
+| `+` / `-` | resolution scale |
+
+Keys and the web UI stay in sync in both directions.
+
+## Web UI
+
+The control panel builds itself from the parameter schema in `src/params.rs` — adding a
+slider means adding one row to `SCHEMA`, with no JavaScript changes. Sliders cover audio
+response, motion, per-mode simulation settings, color, dithering, and CRT post-processing;
+there are live level meters and a BPM readout, plus named presets saved to
+`~/.config/vizfx/presets.json`.
+
+## Design
+
+See [DESIGN.md](DESIGN.md) for architecture, module contracts, and the rendering pipeline.
+
+The short version: an audio thread fills a ring buffer, an analysis pass turns that into a
+frozen `AudioFrame` struct, the active mode draws float RGB into a `Canvas`, and a post
+chain runs bloom → palette → dither → CRT effects before emitting to the terminal.
+Dithering happens *after* palette mapping and *before* the CRT pass, which is what makes
+the banding read as deliberate rather than as a color-depth artifact.
+
+## Development
+
+```sh
+cargo test              # unit tests, no audio device or network required
+cargo test -- --ignored # benchmarks and live-capture checks
+```
