@@ -59,6 +59,7 @@ pub struct Renderer {
     prev_id: Option<u32>,
     hud: bool,
     use_kitty: bool,
+    use_shm: bool,
     valid: bool,
 }
 
@@ -90,6 +91,7 @@ impl Renderer {
             prev_id: None,
             hud: true,
             use_kitty: kitty::supported(),
+            use_shm: kitty::shm_supported(),
             valid: false,
         }
     }
@@ -117,6 +119,12 @@ impl Renderer {
     pub fn use_kitty(&mut self, on: bool) {
         self.use_kitty = on;
         self.invalidate();
+    }
+
+    /// Force the shared-memory transmission medium on or off; otherwise it is
+    /// probed from the environment once at construction.
+    pub fn use_shm(&mut self, on: bool) {
+        self.use_shm = on;
     }
 
     /// Measured frames per second, smoothed.
@@ -230,7 +238,11 @@ impl Renderer {
     fn emit_kitty(&mut self, w: usize, h: usize) {
         let id = kitty::IMAGE_IDS[(self.frame % 2) as usize];
         let (cols, rows) = self.grid;
-        kitty::frame(&mut self.out, &self.rgb, w, h, cols, rows, id);
+        let placed =
+            self.use_shm && kitty::frame_shm(&mut self.out, &self.rgb, w, h, cols, rows, id);
+        if !placed {
+            kitty::frame(&mut self.out, &self.rgb, w, h, cols, rows, id);
+        }
         // Delete the previous frame's image only after the new one has been
         // placed, so there is never a gap where nothing is on screen.
         if let Some(prev) = self.prev_id.replace(id) {
@@ -441,6 +453,9 @@ mod tests {
     fn renderer(kitty_on: bool) -> Renderer {
         let mut r = Renderer::new();
         r.use_kitty(kitty_on);
+        // These tests assert on the inline-base64 escape stream; the shm
+        // medium is exercised by its own test below.
+        r.use_shm(false);
         r
     }
 
@@ -557,6 +572,30 @@ mod tests {
         let decoded = STANDARD.decode(&payload).expect("valid base64");
         assert_eq!(decoded, r.rgb, "transmitted pixels differ from the packed frame");
         assert_eq!(decoded.len(), 32 * 16 * 3);
+    }
+
+    #[test]
+    fn shm_medium_is_preferred_and_falls_back_to_direct() {
+        if !std::path::Path::new("/dev/shm").is_dir() {
+            return;
+        }
+        let _guard = kitty::shm_test_lock();
+        let c = Canvas::new(16, 16);
+        let p = Params::default();
+        let a = AudioFrame::default();
+        let mut r = renderer(true);
+        r.use_shm(true);
+        let mut out = Vec::new();
+        r.present(&c, &p, &a, 0.0, &mut out).expect("write");
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("t=s"), "shm medium not used: {s}");
+        assert!(!s.contains("m=1"), "shm frames must not be chunked");
+        kitty::cleanup_shm();
+
+        r.use_shm(false);
+        let mut out = Vec::new();
+        r.present(&c, &p, &a, 0.0, &mut out).expect("write");
+        assert!(!String::from_utf8_lossy(&out).contains("t=s"), "direct path not restored");
     }
 
     #[test]

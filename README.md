@@ -84,8 +84,13 @@ End-to-end that gives ~52 fps in a 170×44 terminal (1360×704 px). If you want 
 headroom: drop `resolution_scale`, turn `bloom` off, or use `bayer8` over `floyd`
 (ordered dithering is ~25% cheaper than error diffusion, which must run in bands).
 
-Direct-transmit RGB at 60fps is roughly 450 MB/s of escape stream into the terminal;
-that decode cost is the terminal's, and it is inherent to the kitty `f=24` path.
+When the terminal is local, frames are handed over through POSIX shared memory
+(`t=s`) — the escape stream then only names the object, and the terminal's parser
+drops out of the equation. That matters most in ghostty, whose parser sustains only
+~8 fps of direct-transmit stream at 1900×1000 but reads shm frames at >1000/s.
+The fallback (SSH, no `/dev/shm`, or `VIZFX_SHM=0`) is direct-transmit RGB, which
+at 60fps is roughly 450 MB/s of escape stream; that decode cost is the terminal's,
+and it is inherent to the kitty `f=24` path.
 
 ## Development
 

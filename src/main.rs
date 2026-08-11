@@ -44,6 +44,7 @@ impl Drop for TerminalGuard {
         // Best-effort restore; we are often unwinding or exiting here.
         let mut out = io::stdout();
         let _ = render::kitty::delete_all(&mut out);
+        render::kitty::cleanup_shm();
         let _ = execute!(out, cursor::Show, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
         let _ = out.flush();

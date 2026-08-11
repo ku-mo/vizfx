@@ -1,9 +1,15 @@
 //! Kitty graphics protocol emitter and terminal geometry.
 //!
-//! Frames go out as `a=T` direct transmissions of raw 24-bit RGB. Every escape
-//! carries `q=2`: without it the terminal answers each transmission with an
-//! `OK` response on stdin, which crossterm then reads as garbage key events and
-//! the keyboard stops working.
+//! When the terminal is local, frames go through POSIX shared memory (`t=s`):
+//! the escape then only names the object, which sidesteps base64 and the
+//! terminal's escape parser entirely. That parser is the bottleneck — ghostty
+//! ingests a direct-transmit stream at ~8 fps at 1900×1000 but reads shm
+//! frames at four-digit rates — and kitty and wezterm support the medium too.
+//!
+//! The fallback (SSH, no `/dev/shm`, `VIZFX_SHM=0`) is `a=T` direct
+//! transmission of raw 24-bit RGB. Every escape carries `q=2`: without it the
+//! terminal answers each transmission with an `OK` response on stdin, which
+//! crossterm then reads as garbage key events and the keyboard stops working.
 //!
 //! Two image ids are used alternately and the previous one is deleted right
 //! after the new one lands. Reusing a single id makes the terminal free and
@@ -96,6 +102,83 @@ pub fn supported() -> bool {
         };
         named(&term) || named(&prog) || std::env::var_os("KITTY_WINDOW_ID").is_some()
     })
+}
+
+/// Whether frames should go through POSIX shared memory (`t=s`) instead of
+/// inline base64. Shared memory only exists on the machine the terminal runs
+/// on, so this is off over SSH. `VIZFX_SHM=0/1` forces the decision either way.
+pub fn shm_supported() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| {
+        if let Ok(v) = std::env::var("VIZFX_SHM") {
+            return v != "0" && !v.eq_ignore_ascii_case("false");
+        }
+        if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+            return false;
+        }
+        std::path::Path::new("/dev/shm").is_dir()
+    })
+}
+
+/// Shared memory object (name, filesystem path) for each entry of
+/// `IMAGE_IDS`, unique per process so two instances sharing a terminal never
+/// collide. Objects are created as plain files under `/dev/shm`: on Linux
+/// that is exactly what `shm_open` does, minus the unsafe.
+fn shm_objects() -> &'static [(String, String); 2] {
+    static O: OnceLock<[(String, String); 2]> = OnceLock::new();
+    O.get_or_init(|| {
+        IMAGE_IDS.map(|id| {
+            let name = format!("/vizfx-{}-{id}", std::process::id());
+            let path = format!("/dev/shm{name}");
+            (name, path)
+        })
+    })
+}
+
+/// Append a full frame transmitted through shared memory: cursor home, then a
+/// single placement escape whose payload is the object name. Only the two
+/// `IMAGE_IDS` have objects. Returns false with `dst` untouched when the
+/// object cannot be written; the caller falls back to `frame`.
+pub fn frame_shm(dst: &mut Vec<u8>, rgb: &[u8], w: usize, h: usize, cols: u16, rows: u16, id: u32) -> bool {
+    let need = w.saturating_mul(h).saturating_mul(3);
+    if need == 0 || rgb.len() < need {
+        return false;
+    }
+    let Some(slot) = IMAGE_IDS.iter().position(|i| *i == id) else {
+        return false;
+    };
+    let (name, path) = &shm_objects()[slot];
+    // Unlink before writing: the terminal unlinks each object after reading
+    // it, but if it is still mid-read, truncating the inode under it would
+    // fault it. Removal gives this frame a fresh inode and leaves theirs be.
+    let _ = std::fs::remove_file(path);
+    if std::fs::write(path, &rgb[..need]).is_err() {
+        return false;
+    }
+    dst.extend_from_slice(b"\x1b[H");
+    dst.extend_from_slice(b"\x1b_Ga=T,t=s,f=24,s=");
+    push_u32(dst, w as u32);
+    dst.extend_from_slice(b",v=");
+    push_u32(dst, h as u32);
+    dst.extend_from_slice(b",c=");
+    push_u32(dst, cols.max(1) as u32);
+    dst.extend_from_slice(b",r=");
+    push_u32(dst, rows.max(1) as u32);
+    dst.extend_from_slice(b",i=");
+    push_u32(dst, id);
+    dst.extend_from_slice(b",z=-1,C=1,q=2;");
+    encode_into(dst, name.as_bytes());
+    dst.extend_from_slice(ST);
+    true
+}
+
+/// Remove this process's shm objects. The terminal unlinks each object after
+/// reading it, so normally there is nothing here; this covers frames that
+/// were never consumed — a quit mid-frame, or a terminal without `t=s`.
+pub fn cleanup_shm() {
+    for (_, path) in shm_objects() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Delete every image and placement this process created. Used on teardown.
@@ -225,6 +308,15 @@ fn encode_slice_into(src: &[u8], dst: &mut [u8]) {
     let _ = STANDARD.encode_slice(src, dst);
 }
 
+/// Serializes tests (here and in `present`) that touch the process-wide shm
+/// objects; without it `cleanup_shm` in one test can delete a file another
+/// test just wrote.
+#[cfg(test)]
+pub(crate) fn shm_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +425,41 @@ mod tests {
         assert!(dst.is_empty());
         frame(&mut dst, &[1, 2, 3], 8, 8, 80, 24, 1);
         assert!(dst.is_empty(), "must not read past the end of a short buffer");
+    }
+
+    #[test]
+    fn shm_frame_round_trips_and_cleanup_removes_the_object() {
+        if !std::path::Path::new("/dev/shm").is_dir() {
+            return; // no tmpfs here; the runtime falls back to direct anyway
+        }
+        let _guard = shm_test_lock();
+        let (w, h) = (16, 8);
+        let data = rgb(w * h * 3);
+        let mut dst = Vec::new();
+        assert!(frame_shm(&mut dst, &data, w, h, 8, 4, IMAGE_IDS[0]));
+        assert!(dst.starts_with(b"\x1b[H"), "cursor is not homed first");
+        let blocks = parse(&dst);
+        assert_eq!(blocks.len(), 1);
+        let (keys, payload) = &blocks[0];
+        for key in ["a=T", "t=s", "f=24", "s=16", "v=8", "c=8", "r=4", "q=2"] {
+            assert!(keys.contains(key), "{key} missing: {keys}");
+        }
+        assert!(keys.contains(&format!("i={}", IMAGE_IDS[0])), "{keys}");
+        let name = String::from_utf8(STANDARD.decode(payload).expect("valid base64"))
+            .expect("utf8 name");
+        assert!(name.starts_with('/'), "shm names are absolute: {name}");
+        let path = format!("/dev/shm{name}");
+        assert_eq!(std::fs::read(&path).expect("object exists"), data, "pixels differ");
+        cleanup_shm();
+        assert!(!std::path::Path::new(&path).exists(), "cleanup left {path}");
+    }
+
+    #[test]
+    fn shm_frame_rejects_short_input_and_foreign_ids() {
+        let mut dst = Vec::new();
+        assert!(!frame_shm(&mut dst, &[1, 2, 3], 8, 8, 80, 24, IMAGE_IDS[0]));
+        assert!(!frame_shm(&mut dst, &[0; 16 * 16 * 3], 16, 16, 80, 24, 0xBEEF));
+        assert!(dst.is_empty(), "failed transmissions must leave dst untouched");
     }
 
     #[test]
