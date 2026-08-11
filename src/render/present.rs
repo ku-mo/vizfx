@@ -15,7 +15,6 @@ use super::canvas::Canvas;
 use super::{dither, kitty, palette, post};
 use crate::analysis::AudioFrame;
 use crate::params::Params;
-use rayon::prelude::*;
 use std::io::Write;
 use std::time::Instant;
 
@@ -41,12 +40,11 @@ pub struct Renderer {
     bloom: post::Bloom,
     ditherer: dither::Ditherer,
 
-    /// Full-resolution display-space working buffer (post-palette).
-    work: Vec<[f32; 3]>,
-    /// Gather source for chromatic aberration.
-    scratch: Vec<[f32; 3]>,
-    /// Packed 8-bit sRGB frame handed to the graphics protocol.
+    /// The 8-bit frame: palette-mapped, dithered, post-processed. This is the
+    /// only full-resolution buffer in the pipeline.
     rgb: Vec<u8>,
+    /// Gather source for chromatic aberration.
+    scratch: Vec<u8>,
     /// The frame's entire escape stream, written to the terminal in one go.
     out: Vec<u8>,
     /// Previous half-block cell colours; empty means "redraw everything".
@@ -79,9 +77,8 @@ impl Renderer {
             lut: palette::Lut::new(),
             bloom: post::Bloom::new(),
             ditherer: dither::Ditherer::new(),
-            work: Vec::new(),
-            scratch: Vec::new(),
             rgb: Vec::new(),
+            scratch: Vec::new(),
             out: Vec::new(),
             cells: Vec::new(),
             dims: (0, 0),
@@ -152,8 +149,6 @@ impl Renderer {
         }
         if self.dims != (w, h) {
             self.dims = (w, h);
-            self.work.clear();
-            self.work.resize(w * h, [0.0; 3]);
             self.rgb.clear();
             self.rgb.resize(w * h * 3, 0);
             self.invalidate();
@@ -173,25 +168,45 @@ impl Renderer {
 
         self.lut.update(p, t);
         self.bloom.prepare(canvas, p.bloom);
-        self.palette_pass(canvas);
 
-        self.ditherer.apply(
-            &mut self.work,
+        // Palette map and dither are fused: the mapped colour is handed to the
+        // kernel a pixel at a time and only the quantized byte is ever stored.
+        {
+            // Split the borrows by hand — the closure reads the palette and the
+            // glow while the ditherer writes the frame.
+            let Self { ditherer, rgb, lut, bloom, .. } = self;
+            let lut = &*lut;
+            let bloom = &*bloom;
+            let bloom_on = bloom.active();
+            let src = &canvas.px[..w * h];
+            ditherer.apply(
+                rgb,
+                w,
+                h,
+                dither::Kernel::from_name(&p.dither_kernel),
+                p.dither_levels,
+                p.dither_scale,
+                self.frame,
+                p.dither_animate,
+                // The palette LUT already left linear light.
+                dither::Space::Perceptual,
+                |y| {
+                    let srow = &src[y * w..y * w + w];
+                    let brow = if bloom_on { Some(bloom.row(y)) } else { None };
+                    move |x| map_pixel(srow[x], brow.as_ref(), x, lut)
+                },
+            );
+        }
+
+        post::aberration(&mut self.rgb, &mut self.scratch, w, h, p.aberration);
+        post::crt(
+            &mut self.rgb,
             w,
             h,
-            dither::Kernel::from_name(&p.dither_kernel),
-            p.dither_levels,
-            p.dither_scale,
-            self.frame,
-            p.dither_animate,
-            // The palette LUT already left linear light.
-            dither::Space::Perceptual,
+            p.scanlines,
+            p.vignette,
+            self.flash * p.flash_strength,
         );
-
-        post::aberration(&mut self.work, &mut self.scratch, w, h, p.aberration);
-        post::scanlines(&mut self.work, w, h, p.scanlines);
-        post::vignette(&mut self.work, w, h, p.vignette);
-        post::flash(&mut self.work, self.flash * p.flash_strength);
 
         self.out.clear();
         if self.grid == (0, 0) {
@@ -212,80 +227,7 @@ impl Renderer {
         out.write_all(&self.out)
     }
 
-    /// Canvas → graded, bloomed, palette-mapped display-space RGB.
-    ///
-    /// The hottest loop in the program: it runs once per pixel per frame. The
-    /// LUT, the bloom rows and the loop bounds are all hoisted out of it, the
-    /// luminance→colour lookup is a single `sqrt` plus an indexed load, and the
-    /// rows are spread across cores — at 1900×1000 this pass alone is ~2M
-    /// iterations and was 60ms before any of that.
-    fn palette_pass(&mut self, canvas: &Canvas) {
-        let (w, h) = (canvas.w, canvas.h);
-        let lut = &self.lut;
-        let bloom = &self.bloom;
-        let bloom_on = bloom.active();
-        let src = &canvas.px[..w * h];
-        let dst = &mut self.work[..w * h];
-
-        dst.par_chunks_mut(w)
-            .zip(src.par_chunks(w))
-            .enumerate()
-            .for_each(|(y, (drow, srow))| {
-                let brow = if bloom_on { Some(bloom.row(y)) } else { None };
-                for (x, (o, s)) in drow.iter_mut().zip(srow.iter()).enumerate() {
-                    // Modes may emit NaN (a diverging attractor, a divide by
-                    // zero in the fluid solver); one bad pixel must not poison
-                    // a whole frame.
-                    let mut r = if s[0].is_finite() { s[0].max(0.0) } else { 0.0 };
-                    let mut gg = if s[1].is_finite() { s[1].max(0.0) } else { 0.0 };
-                    let mut b = if s[2].is_finite() { s[2].max(0.0) } else { 0.0 };
-                    if let Some(br) = &brow {
-                        let bl = br.sample(x);
-                        r += bl[0];
-                        gg += bl[1];
-                        b += bl[2];
-                    }
-
-                    let lum = LUM[0] * r + LUM[1] * gg + LUM[2] * b;
-                    let base = lut.get_lum(lum);
-
-                    let max = r.max(gg).max(b);
-                    let min = r.min(gg).min(b);
-                    let sat = if max > 1e-5 { (max - min) / max } else { 0.0 };
-                    let mix = sat * CHROMA_KEEP;
-                    *o = if mix > 1e-3 && lum > 1e-5 {
-                        // Tint the ramp colour by the source's own colour
-                        // ratio. The ratio is luminance-normalized, so this
-                        // shifts hue without moving brightness off the ramp.
-                        let inv = 1.0 / lum;
-                        [
-                            base[0] * (1.0 + mix * ((r * inv).min(CHROMA_RATIO_MAX) - 1.0)),
-                            base[1] * (1.0 + mix * ((gg * inv).min(CHROMA_RATIO_MAX) - 1.0)),
-                            base[2] * (1.0 + mix * ((b * inv).min(CHROMA_RATIO_MAX) - 1.0)),
-                        ]
-                    } else {
-                        base
-                    };
-                }
-            });
-    }
-
-    fn pack_rgb(&mut self, w: usize, h: usize) {
-        let src = &self.work[..w * h];
-        let dst = &mut self.rgb[..w * h * 3];
-        dst.par_chunks_mut(w * 3)
-            .zip(src.par_chunks(w))
-            .for_each(|(drow, srow)| {
-                for (px, o) in srow.iter().zip(drow.chunks_exact_mut(3)) {
-                    o[0] = to_u8(px[0]);
-                    o[1] = to_u8(px[1]);
-                    o[2] = to_u8(px[2]);
-                }
-            });
-    }
-
     fn emit_kitty(&mut self, w: usize, h: usize) {
-        self.pack_rgb(w, h);
         let id = kitty::IMAGE_IDS[(self.frame % 2) as usize];
         let (cols, rows) = self.grid;
         kitty::frame(&mut self.out, &self.rgb, w, h, cols, rows, id);
@@ -317,6 +259,7 @@ impl Renderer {
         }
 
         let sub_rows = rows * 2;
+        let rgb = &self.rgb;
         // Cursor position and colour state we have already told the terminal
         // about, so runs of adjacent cells cost one byte each plus the glyph.
         let mut cursor: Option<(usize, usize)> = None;
@@ -328,15 +271,15 @@ impl Renderer {
             let y1 = (2 * r + 1) * h / sub_rows;
             for c in 0..cols {
                 let x = c * w / cols;
-                let up = self.work[y0.min(h - 1) * w + x.min(w - 1)];
-                let lo = self.work[y1.min(h - 1) * w + x.min(w - 1)];
+                let up = (y0.min(h - 1) * w + x.min(w - 1)) * 3;
+                let lo = (y1.min(h - 1) * w + x.min(w - 1)) * 3;
                 let cell: Cell = [
-                    to_u8(up[0]),
-                    to_u8(up[1]),
-                    to_u8(up[2]),
-                    to_u8(lo[0]),
-                    to_u8(lo[1]),
-                    to_u8(lo[2]),
+                    rgb[up],
+                    rgb[up + 1],
+                    rgb[up + 2],
+                    rgb[lo],
+                    rgb[lo + 1],
+                    rgb[lo + 2],
                 ];
                 let idx = r * cols + c;
                 if !self.valid || self.cells[idx] != cell {
@@ -391,10 +334,18 @@ impl Renderer {
             self.out.extend_from_slice(b"--- bpm");
         }
         let _ = write!(self.out, " | {} | {}", p.palette, p.dither_kernel);
+        // Fit the terminal: pad to a fixed width so a shrinking value cannot
+        // leave stale characters behind, but never past the last column, or the
+        // line wraps and dirties the row below it.
+        let width = WIDTH.min(self.grid.0.max(8) as usize);
         let mut n = self.out.len() - start;
-        while n < WIDTH {
+        while n < width {
             self.out.push(b' ');
             n += 1;
+        }
+        if n > width {
+            self.out.truncate(start + width);
+            n = width;
         }
         self.out.extend_from_slice(b"\x1b[0m");
 
@@ -410,17 +361,52 @@ impl Renderer {
     }
 }
 
-/// Display-space float → 8-bit. The buffer is already gamma-encoded here, so
-/// this is a scale and a round; non-finite values read as black.
+/// One canvas pixel → display-space palette colour.
+///
+/// The hottest code in the program: it runs once per pixel per frame, called
+/// straight from the dither kernel. The luminance→colour lookup is a single
+/// `sqrt` and an indexed load, and everything row-invariant is already hoisted
+/// into `brow` by the caller.
 #[inline(always)]
-fn to_u8(v: f32) -> u8 {
-    if !(v > 0.0) {
-        0
-    } else if v >= 1.0 {
-        255
-    } else {
-        (v * 255.0 + 0.5) as u8
+fn map_pixel(s: [f32; 3], brow: Option<&post::BloomRow<'_>>, x: usize, lut: &palette::Lut) -> [f32; 3] {
+    // Modes may emit NaN (a diverging attractor, a divide by zero in the fluid
+    // solver); one bad pixel must not poison a whole frame.
+    let mut r = if s[0].is_finite() { s[0].max(0.0) } else { 0.0 };
+    let mut g = if s[1].is_finite() { s[1].max(0.0) } else { 0.0 };
+    let mut b = if s[2].is_finite() { s[2].max(0.0) } else { 0.0 };
+    if let Some(br) = brow {
+        let bl = br.sample(x);
+        r += bl[0];
+        g += bl[1];
+        b += bl[2];
     }
+
+    let lum = LUM[0] * r + LUM[1] * g + LUM[2] * b;
+    let base = lut.get_lum(lum);
+
+    // Tint the ramp colour by the source's own colour ratio. The ratio is
+    // luminance-normalized, so this shifts hue without moving brightness off
+    // the ramp, and it is scaled by how saturated the source was to begin with.
+    //
+    // Written branchlessly — `base * (1 - mix + min(c*k, mix*RATIO_MAX))` is
+    // the same expression with `k = mix/lum` hoisted out. A conditional here
+    // mispredicts on every colour edge in the image, which measured worse than
+    // just doing the arithmetic for grey pixels too.
+    // `mix` is the source saturation `(max-min)/max` times CHROMA_KEEP and `k`
+    // is `mix/lum`; folding them into one quotient keeps a single divide on the
+    // critical path, which measured worth ~1ms a frame on its own.
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let denom = max * lum;
+    let k = if denom > 1e-10 { CHROMA_KEEP * (max - min) / denom } else { 0.0 };
+    let mix = k * lum;
+    let flat = 1.0 - mix;
+    let cap = mix * CHROMA_RATIO_MAX;
+    [
+        base[0] * (flat + (r * k).min(cap)),
+        base[1] * (flat + (g * k).min(cap)),
+        base[2] * (flat + (b * k).min(cap)),
+    ]
 }
 
 fn push_num(dst: &mut Vec<u8>, v: usize) {
@@ -663,14 +649,14 @@ mod tests {
         for _ in 0..3 {
             r.present(&c, &p, &a, 0.0, &mut sink).expect("write");
         }
-        let ptrs = (r.work.as_ptr(), r.rgb.as_ptr(), r.out.as_ptr());
-        let caps = (r.work.capacity(), r.rgb.capacity(), r.out.capacity());
+        let ptrs = (r.rgb.as_ptr(), r.out.as_ptr());
+        let caps = (r.rgb.capacity(), r.out.capacity());
         for i in 0..30 {
             sink.clear();
             r.present(&c, &p, &a, i as f32 * 0.016, &mut sink).expect("write");
         }
-        assert_eq!(ptrs, (r.work.as_ptr(), r.rgb.as_ptr(), r.out.as_ptr()), "buffer moved");
-        assert_eq!(caps, (r.work.capacity(), r.rgb.capacity(), r.out.capacity()));
+        assert_eq!(ptrs, (r.rgb.as_ptr(), r.out.as_ptr()), "buffer moved");
+        assert_eq!(caps, (r.rgb.capacity(), r.out.capacity()));
     }
 
     #[test]
@@ -712,16 +698,30 @@ mod tests {
                 for _ in 0..n {
                     $body;
                 }
-                println!("{:>16}: {:6.2} ms", $label, t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+                println!(
+                    "{:>16}: {:6.2} ms",
+                    $label,
+                    t0.elapsed().as_secs_f64() * 1000.0 / n as f64
+                );
             }};
         }
+        let quantize = |r: &mut Renderer, c: &Canvas, k: dither::Kernel| {
+            let Renderer { ditherer, rgb, lut, bloom, .. } = r;
+            let (lut, bloom) = (&*lut, &*bloom);
+            let on = bloom.active();
+            let src = &c.px[..W * H];
+            ditherer.apply(rgb, W, H, k, 6.0, 1.0, 1, false, dither::Space::Perceptual, |y| {
+                let srow = &src[y * W..y * W + W];
+                let brow = if on { Some(bloom.row(y)) } else { None };
+                move |x| map_pixel(srow[x], brow.as_ref(), x, lut)
+            });
+        };
         time!("bloom", r.bloom.prepare(&c, 0.4));
-        time!("palette", r.palette_pass(&c));
-        let sp = dither::Space::Perceptual;
-        time!("dither b8", r.ditherer.apply(&mut r.work, W, H, dither::Kernel::Bayer8, 6.0, 1.0, 1, false, sp));
-        time!("dither floyd", r.ditherer.apply(&mut r.work, W, H, dither::Kernel::Floyd, 6.0, 1.0, 1, false, sp));
-        time!("vignette", post::vignette(&mut r.work, W, H, 0.25));
-        time!("pack_rgb", r.pack_rgb(W, H));
+        time!("palette+bayer8", quantize(&mut r, &c, dither::Kernel::Bayer8));
+        time!("palette+floyd", quantize(&mut r, &c, dither::Kernel::Floyd));
+        time!("palette+none", quantize(&mut r, &c, dither::Kernel::None));
+        time!("crt", post::crt(&mut r.rgb, W, H, 0.5, 0.25, 0.0));
+        time!("aberration", post::aberration(&mut r.rgb, &mut r.scratch, W, H, 2.0));
         time!("kitty emit", {
             r.out.clear();
             kitty::frame(&mut r.out, &r.rgb, W, H, 237, 62, 1);

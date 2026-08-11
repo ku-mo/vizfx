@@ -9,7 +9,7 @@ via the kitty graphics protocol, with a live web UI for parameter control.
 |---|---|
 | Language | Rust 2024 |
 | Render target | Kitty graphics protocol (RGB pixel canvas), half-block fallback |
-| Audio source | PipeWire default-sink `.monitor` via cpal |
+| Audio source | PipeWire default sink, captured with `pw-record -P stream.capture.sink=true` |
 | Modes | 3 switchable: `fluid`, `particles`, `crt` |
 | Control plane | axum HTTP + WebSocket, static single-page UI |
 
@@ -17,7 +17,7 @@ via the kitty graphics protocol, with a live web UI for parameter control.
 
 ```
                  ┌──────────────┐
-  sink.monitor ─▶│  audio.rs    │ cpal stream → lock-free ring buffer
+  sink monitor ─▶│  audio.rs    │ pw-record child → lock-free ring buffer
                  └──────┬───────┘
                         │ samples
                  ┌──────▼───────┐
@@ -35,7 +35,8 @@ via the kitty graphics protocol, with a live web UI for parameter control.
 ```
 
 Two threads plus async runtime:
-- **Audio thread** — cpal callback, writes into ring buffer. Never blocks.
+- **Audio thread** — reads raw f32 off `pw-record`'s stdout into a ring buffer.
+  Never blocks the render loop; `frame()` only touches atomics.
 - **Render thread** (main) — fixed-step loop at `target_fps`; pulls an `AudioFrame`,
   reads `Params` snapshot, steps the active mode, composites, emits to stdout.
 - **Tokio runtime** (background) — axum server; mutates `Params` under `RwLock`.

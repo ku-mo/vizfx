@@ -12,6 +12,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use rayon::prelude::*;
 use std::io::Write;
 use std::sync::OnceLock;
 
@@ -81,6 +82,12 @@ pub fn supported() -> bool {
         if let Ok(v) = std::env::var("VIZFX_KITTY") {
             return v != "0" && !v.eq_ignore_ascii_case("false");
         }
+        // Multiplexers pass most escapes through but rewrite or truncate APCs,
+        // which turns a graphics frame into screenfuls of garbage. The
+        // half-block path works everywhere, so prefer it here.
+        if std::env::var_os("TMUX").is_some() || std::env::var_os("ZELLIJ").is_some() {
+            return false;
+        }
         let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
         let prog = std::env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
         let named = |s: &str| {
@@ -128,47 +135,94 @@ pub fn frame(dst: &mut Vec<u8>, rgb: &[u8], w: usize, h: usize, cols: u16, rows:
         return;
     }
     let data = &rgb[..need];
+    let n = data.len().div_ceil(CHUNK_IN);
 
     // Home the cursor so the image lands at the top-left of the screen.
     dst.extend_from_slice(b"\x1b[H");
 
-    let chunks = data.len().div_ceil(CHUNK_IN);
-    for (i, part) in data.chunks(CHUNK_IN).enumerate() {
-        let last = i + 1 == chunks;
-        if i == 0 {
-            // z=-1 keeps the image below text so the HUD stays readable;
-            // C=1 stops the cursor from moving, which otherwise scrolls the
-            // screen when the image reaches the last row.
-            dst.extend_from_slice(b"\x1b_Ga=T,f=24,s=");
-            push_u32(dst, w as u32);
-            dst.extend_from_slice(b",v=");
-            push_u32(dst, h as u32);
-            dst.extend_from_slice(b",c=");
-            push_u32(dst, cols.max(1) as u32);
-            dst.extend_from_slice(b",r=");
-            push_u32(dst, rows.max(1) as u32);
-            dst.extend_from_slice(b",i=");
-            push_u32(dst, id);
-            dst.extend_from_slice(b",z=-1,C=1,q=2,m=");
-        } else {
-            dst.extend_from_slice(b"\x1b_Gm=");
-        }
-        dst.push(if last { b'0' } else { b'1' });
-        dst.push(b';');
+    // z=-1 keeps the image below text so the HUD stays readable; C=1 stops the
+    // cursor from moving, which otherwise scrolls the screen when the image
+    // reaches the last row.
+    dst.extend_from_slice(b"\x1b_Ga=T,f=24,s=");
+    push_u32(dst, w as u32);
+    dst.extend_from_slice(b",v=");
+    push_u32(dst, h as u32);
+    dst.extend_from_slice(b",c=");
+    push_u32(dst, cols.max(1) as u32);
+    dst.extend_from_slice(b",r=");
+    push_u32(dst, rows.max(1) as u32);
+    dst.extend_from_slice(b",i=");
+    push_u32(dst, id);
+    dst.extend_from_slice(b",z=-1,C=1,q=2,m=");
+    dst.push(if n == 1 { b'0' } else { b'1' });
+    dst.push(b';');
 
-        // Encode straight into the output buffer — the frame is several
-        // megabytes and a staging copy of it is measurable at 60fps.
-        let at = dst.len();
-        let n = base64::encoded_len(part.len(), true).unwrap_or(0);
-        dst.resize(at + n, 0);
-        match STANDARD.encode_slice(part, &mut dst[at..]) {
-            Ok(written) => dst.truncate(at + written),
-            // Cannot happen: the buffer was sized by `encoded_len`. Emitting a
-            // short frame beats panicking in the render loop.
-            Err(_) => dst.truncate(at),
-        }
-        dst.extend_from_slice(b"\x1b\\");
+    if n == 1 {
+        encode_into(dst, data);
+        dst.extend_from_slice(ST);
+        return;
     }
+
+    // Every chunk after the first has a fixed-size header and a full payload,
+    // so the whole output layout is known up front: allocate it once and let
+    // the chunks base64 themselves in parallel into disjoint slices. At 60fps
+    // this encode is 5.7MB a frame and was the last serial stage in the pipe.
+    let last_in = data.len() - (n - 1) * CHUNK_IN;
+    let last_out = base64::encoded_len(last_in, true).unwrap_or(0);
+    let head = dst.len();
+    let mid_len = (n - 2) * STRIDE;
+    dst.resize(head + CHUNK + ST.len() + mid_len + CONT.len() + last_out + ST.len(), 0);
+
+    let (first, rest) = dst[head..].split_at_mut(CHUNK + ST.len());
+    let (mids, last) = rest.split_at_mut(mid_len);
+
+    rayon::join(
+        || {
+            // Chunk 0: its header was already written above.
+            encode_slice_into(&data[..CHUNK_IN], &mut first[..CHUNK]);
+            first[CHUNK..].copy_from_slice(ST);
+
+            last[..CONT.len()].copy_from_slice(CONT);
+            last[CONT.len() - 2] = b'0'; // m=0 on the final chunk
+            encode_slice_into(&data[(n - 1) * CHUNK_IN..], &mut last[CONT.len()..][..last_out]);
+            last[CONT.len() + last_out..].copy_from_slice(ST);
+        },
+        || {
+            mids.par_chunks_mut(STRIDE).enumerate().for_each(|(i, out)| {
+                let src = &data[(i + 1) * CHUNK_IN..(i + 2) * CHUNK_IN];
+                out[..CONT.len()].copy_from_slice(CONT);
+                encode_slice_into(src, &mut out[CONT.len()..CONT.len() + CHUNK]);
+                out[CONT.len() + CHUNK..].copy_from_slice(ST);
+            });
+        },
+    );
+}
+
+/// Continuation-chunk header. The `1` is overwritten with `0` on the last one.
+const CONT: &[u8] = b"\x1b_Gm=1;";
+/// String terminator.
+const ST: &[u8] = b"\x1b\\";
+/// Bytes one full continuation chunk occupies in the output.
+const STRIDE: usize = CONT.len() + CHUNK + 2;
+
+/// Base64 `src` onto the end of `dst`.
+fn encode_into(dst: &mut Vec<u8>, src: &[u8]) {
+    let at = dst.len();
+    let n = base64::encoded_len(src.len(), true).unwrap_or(0);
+    dst.resize(at + n, 0);
+    match STANDARD.encode_slice(src, &mut dst[at..]) {
+        Ok(written) => dst.truncate(at + written),
+        // Cannot happen: the buffer was sized by `encoded_len`. Emitting a
+        // short frame beats panicking in the render loop.
+        Err(_) => dst.truncate(at),
+    }
+}
+
+/// Base64 `src` into an exactly-sized `dst`.
+fn encode_slice_into(src: &[u8], dst: &mut [u8]) {
+    // Same reasoning as above: a failure here is impossible by construction,
+    // and a torn frame is a better outcome than a panic mid-render.
+    let _ = STANDARD.encode_slice(src, dst);
 }
 
 #[cfg(test)]

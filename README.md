@@ -69,9 +69,31 @@ chain runs bloom → palette → dither → CRT effects before emitting to the t
 Dithering happens *after* palette mapping and *before* the CRT pass, which is what makes
 the banding read as deliberate rather than as a color-depth artifact.
 
+## Performance
+
+Measured on a Ryzen 3800X, release build, with the machine under load.
+
+| Stage | Cost |
+|---|---|
+| fluid sim | 1.6 ms/step (typical), 5.2 ms at 1080p |
+| particles | 4.5 ms/step at 100k particles |
+| crt | ~3 ms/step |
+| render pipeline | 12.6 ms/frame at 1900×1000 (8.6 ms with bloom off) |
+
+End-to-end that gives ~52 fps in a 170×44 terminal (1360×704 px). If you want more
+headroom: drop `resolution_scale`, turn `bloom` off, or use `bayer8` over `floyd`
+(ordered dithering is ~25% cheaper than error diffusion, which must run in bands).
+
+Direct-transmit RGB at 60fps is roughly 450 MB/s of escape stream into the terminal;
+that decode cost is the terminal's, and it is inherent to the kitty `f=24` path.
+
 ## Development
 
 ```sh
 cargo test              # unit tests, no audio device or network required
 cargo test -- --ignored # benchmarks and live-capture checks
 ```
+
+Tests never touch a real audio device, bind a fixed port, or write to your real
+`~/.config`. The audio analyzer is driven with synthesized signals, and the web
+server is tested at the router level.

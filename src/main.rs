@@ -1,6 +1,6 @@
 //! vizfx — a TUI music visualizer with dithered particle and fluid effects.
 //!
-//! Three threads of control: cpal's audio callback fills a ring buffer, a tokio
+//! Three threads of control: a `pw-record` reader thread fills a ring buffer, a tokio
 //! runtime serves the web UI and mutates `Params`, and this thread runs the
 //! render loop. Params are snapshotted once per frame so a web edit mid-frame
 //! can never tear the image.
