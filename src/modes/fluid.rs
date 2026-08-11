@@ -2,8 +2,9 @@
 //!
 //! A Stam-style stable-fluids solver: force injection → pressure projection →
 //! semi-Lagrangian advection, on a grid deliberately *decoupled* from the canvas.
-//! The sim runs at roughly one cell per 4×4 canvas pixels and the density field is
-//! bilinearly upsampled at draw time. That decoupling buys two things at once:
+//! The sim runs at one cell per 4×4 canvas pixels (coarser on very large
+//! canvases, see `MAX_CELLS`) and the density field is bilinearly upsampled at
+//! draw time. That decoupling buys two things at once:
 //! the solve stays inside the frame budget at any terminal size, and the forced
 //! smoothness of the upsample is exactly the soft billowy falloff the look wants —
 //! a sim at pixel resolution would read as noise, not gas.
@@ -23,12 +24,18 @@ use crate::noise::Noise;
 use crate::params::Params;
 use crate::render::Canvas;
 
-/// Canvas pixels per sim cell. 4 is the sweet spot: coarse enough that the solve
-/// is cheap, fine enough that the bilinear upsample still resolves plume edges.
+/// Canvas pixels per sim cell at the smallest cell size we will use. 4 is the
+/// sweet spot: coarse enough that the solve is cheap, fine enough that the
+/// bilinear upsample still resolves plume edges.
 const CELL_PX: usize = 4;
-/// Hard cap on either grid axis (including the border). Keeps a 4K canvas from
-/// silently turning into a 1000×1000 pressure solve.
+/// Hard cap on either grid axis (including the border), and on the total.
+/// Cells stay *square* — the cell size grows uniformly until both limits are met,
+/// rather than each axis clamping independently, because clamping per axis on a
+/// 16:9 canvas would silently squash the simulation's aspect ratio and the gas
+/// would drift visibly faster sideways than up.
 const MAX_DIM: usize = 256;
+const MAX_INNER: usize = MAX_DIM - 2;
+const MAX_CELLS: usize = 26_000;
 const MIN_INNER: usize = 3;
 
 /// Emitters along the bottom edge. Each one owns a slice of the spectrum.
@@ -50,10 +57,13 @@ const TEMP_CAP: f32 = 4.0;
 
 /// Multigrid: depth, and smoothing sweeps on the way down, at the bottom, and on
 /// the way back up. Two pre / two post is the standard V(2,2) cycle.
-const MG_MAX_LEVELS: usize = 5;
+const MG_MAX_LEVELS: usize = 4;
 const MG_PRE: u32 = 2;
 const MG_POST: u32 = 2;
 const MG_COARSE: u32 = 24;
+/// V-cycles per projection. Two takes the residual to ~4% of the divergence it
+/// started with, which is far past the point where compressibility is visible.
+const MG_CYCLES: u32 = 2;
 
 #[inline]
 fn fin(x: f32, d: f32) -> f32 {
@@ -252,10 +262,10 @@ fn restrict(f: &Level, c: &mut Level) {
 fn prolong(c: &Level, f: &mut Level) {
     let (cgw, fgw) = (c.gw as isize, f.gw);
     for j in 1..f.gh - 1 {
-        let cj = ((j + 1) / 2) as isize;
+        let cj = j.div_ceil(2) as isize;
         let sy: isize = if j & 1 == 1 { -cgw } else { cgw };
         for i in 1..fgw - 1 {
-            let ci = ((i + 1) / 2) as isize;
+            let ci = i.div_ceil(2) as isize;
             let sx: isize = if i & 1 == 1 { -1 } else { 1 };
             let k = cj * cgw + ci;
             let e = 0.5625 * c.p[k as usize]
@@ -315,7 +325,20 @@ pub struct Fluid {
     /// `mg[0].b` the (negated) divergence.
     mg: Vec<Level>,
     curl: Vec<f32>,
+    /// Per-cell tone-mapped intensity and palette index, both derived once per
+    /// frame on the grid. Interpolating the *shaded* value rather than raw
+    /// density keeps the tone curve's divide out of the per-pixel loop, where it
+    /// would run ~130× more often for a visually identical result.
+    shade: Vec<f32>,
     tint_idx: Vec<u8>,
+    /// Two x-interpolated scanlines of `shade`, plus the resolved tint per
+    /// column. A canvas row only changes which grid rows it straddles every
+    /// `cell` pixels, so caching the horizontal pass turns the inner loop into a
+    /// single lerp — and resolving the palette here rather than per pixel keeps
+    /// an indexed gather out of the hottest loop in the mode.
+    line_a: Vec<f32>,
+    line_b: Vec<f32>,
+    line_c: Vec<[f32; 3]>,
 
     // coarse ambient-curl lattice
     nw: usize,
@@ -371,7 +394,11 @@ impl Fluid {
             band2: Vec::new(),
             mg: Vec::new(),
             curl: Vec::new(),
+            shade: Vec::new(),
             tint_idx: Vec::new(),
+            line_a: Vec::new(),
+            line_b: Vec::new(),
+            line_c: Vec::new(),
             nw: 0,
             nh: 0,
             ncx: Vec::new(),
@@ -396,19 +423,40 @@ impl Fluid {
     fn rebuild(&mut self, w: usize, h: usize) {
         let w = w.max(1);
         let h = h.max(1);
-        let mut iw = (w / CELL_PX).clamp(MIN_INNER, MAX_DIM - 2);
-        let mut ih = (h / CELL_PX).clamp(MIN_INNER, MAX_DIM - 2);
+        // Grow square cells until the grid fits both the per-axis and the total
+        // budget. Bounded: by cell = 64 even a 4096² canvas is 64² cells.
+        let mut cell = CELL_PX;
+        while cell < 64 {
+            let (a, b) = (w / cell, h / cell);
+            if a <= MAX_INNER && b <= MAX_INNER && a * b <= MAX_CELLS {
+                break;
+            }
+            cell += 1;
+        }
+        let mut iw = (w / cell).clamp(MIN_INNER, MAX_INNER);
+        let mut ih = (h / cell).clamp(MIN_INNER, MAX_INNER);
 
-        // Multigrid wants each level to halve exactly, so the interior is trimmed
-        // to a multiple of 2^(levels-1). Losing up to 15 cells off an axis is
+        // Multigrid wants each level to halve exactly, so the interior is snapped
+        // to a multiple of 2^(levels-1). Moving an axis by a few cells is
         // invisible; a ragged coarsening is not.
         let mut levels = 1usize;
         while levels < MG_MAX_LEVELS && (iw >> levels) >= 4 && (ih >> levels) >= 4 {
             levels += 1;
         }
+        // Round to the *nearest* multiple rather than down: the two axes are
+        // trimmed independently, so rounding down on one and not the other is
+        // what introduces anisotropy in the cell shape.
         let align = 1usize << (levels - 1);
-        iw = (iw / align) * align;
-        ih = (ih / align) * align;
+        let snap = |x: usize| {
+            let up = x.div_ceil(align) * align;
+            if up <= MAX_INNER && up - x <= x - (x / align) * align {
+                up
+            } else {
+                (x / align) * align
+            }
+        };
+        iw = snap(iw);
+        ih = snap(ih);
 
         self.cw = w;
         self.ch = h;
@@ -423,9 +471,10 @@ impl Fluid {
             lw /= 2;
             lh /= 2;
         }
-        // Two cycles takes the residual down by ~100×; one is the fallback when
-        // the grid is large enough that even a V-cycle starts to bite.
-        self.cycles = if n > 40_000 { 1 } else { 2 };
+        // `MAX_CELLS` already bounds the solve's cost, so there is no size at
+        // which the cycle count has to be traded away — it measures at well
+        // under a millisecond even on the largest grid this will ever build.
+        self.cycles = MG_CYCLES;
 
         for g in [
             &mut self.u,
@@ -439,12 +488,19 @@ impl Fluid {
             &mut self.band,
             &mut self.band2,
             &mut self.curl,
+            &mut self.shade,
         ] {
             g.clear();
             g.resize(n, 0.0);
         }
         self.tint_idx.clear();
         self.tint_idx.resize(n, 0);
+        for l in [&mut self.line_a, &mut self.line_b] {
+            l.clear();
+            l.resize(w, 0.0);
+        }
+        self.line_c.clear();
+        self.line_c.resize(w, [0.0; 3]);
 
         self.nw = self.gw.div_ceil(NOISE_STRIDE) + 1;
         self.nh = self.gh.div_ceil(NOISE_STRIDE) + 1;
@@ -707,6 +763,9 @@ impl Fluid {
                 restrict(&fine[l], &mut coarse[0]);
             }
             // The coarsest grid is small enough to solve nearly exactly for free.
+            // On a tiny canvas there is no hierarchy at all and `last == 0`, in
+            // which case this is the whole solve — plain relaxation, which is
+            // fine when the domain is only a handful of cells across.
             smooth(&mut self.mg[last], MG_COARSE);
             // Up: interpolate the correction back and clean up the interpolation
             // error it introduced.
@@ -715,10 +774,6 @@ impl Fluid {
                 prolong(&coarse[0], &mut fine[l]);
                 smooth(&mut fine[l], MG_POST);
             }
-        }
-        if last == 0 {
-            // Single-level grid (tiny canvas): no hierarchy to ride, just relax.
-            smooth(&mut self.mg[0], MG_COARSE);
         }
 
         // Subtract ∇p from every face that is an *unknown*. The wall faces set
@@ -844,65 +899,92 @@ impl Fluid {
                     if q > r2 {
                         continue;
                     }
-                    let w = 1.0 - q / r2;
-                    let w = w * w;
+                    let falloff = 1.0 - q / r2;
+                    let wt = falloff * falloff;
                     let k = jj as usize * gw + ii as usize;
                     // Clamp on write: everything downstream (advection, set_bnd,
                     // the draw upsample) is a convex combination, so capping here
                     // is what keeps the whole field inside its bounds.
-                    self.d[k] = (self.d[k] + dm * w).min(DENS_CAP);
-                    self.heat[k] = (self.heat[k] + dm * w * 2.0).min(TEMP_CAP);
-                    self.v[k] -= dv * w;
+                    self.d[k] = (self.d[k] + dm * wt).min(DENS_CAP);
+                    self.heat[k] = (self.heat[k] + dm * wt * 2.0).min(TEMP_CAP);
+                    self.v[k] -= dv * wt;
                     // Band id is a mix, not a sum: it labels the parcel rather
                     // than accumulating in it.
-                    let a = (dm * w * 6.0).clamp(0.0, 1.0);
+                    let a = (dm * wt * 6.0).clamp(0.0, 1.0);
                     self.band[k] = lerp(self.band[k], ft, a);
                 }
             }
         }
     }
 
-    /// Dissipation + per-cell colour index, folded into one sweep so the draw loop
-    /// downstream is a pure table lookup.
+    /// Dissipation, tone mapping and colour index, folded into one grid sweep so
+    /// the per-pixel loop downstream is two loads and a lerp.
     fn finish_grid(&mut self, diss: f32) {
         let (gw, gh) = (self.gw, self.gh);
         let hdiss = diss * 0.93;
-        let Self { u, v, d, heat, band, curl, tint_idx, .. } = self;
+        let Self { u, v, d, heat, band, curl, shade, tint_idx, .. } = self;
         for j in 1..gh - 1 {
             for i in 1..gw - 1 {
                 let k = j * gw + i;
-                d[k] = (d[k] * diss).clamp(0.0, DENS_CAP);
+                let dv = (d[k] * diss).clamp(0.0, DENS_CAP);
+                d[k] = dv;
                 heat[k] = (heat[k] * hdiss).clamp(0.0, TEMP_CAP);
+                // Soft knee rather than a hard clamp: a plume core has to stay
+                // separable from its shoulder after quantisation, and a
+                // saturating curve is what gives the dither stage a gradient to
+                // band instead of a flat blown-out region.
+                shade[k] = dv * 0.9 / (1.0 + dv * 0.75);
                 let sp = (u[k] * u[k] + v[k] * v[k]).sqrt();
                 let h = band[k] * 0.70 + (sp * 0.006).min(0.16) + (curl[k].abs() * 0.02).min(0.20);
                 tint_idx[k] = (h.clamp(0.0, 1.0) * (TINT_N - 1) as f32) as u8;
             }
         }
+        // The upsample's four taps can reach one cell past the last interior
+        // column/row (at zero weight, but 0 * NaN is still NaN), so mirror the
+        // edge outward rather than leaving whatever was there before.
+        set_bnd_scalar(gw, gh, shade);
     }
 
-    /// Bilinear upsample of the density field into the canvas. Every pixel is
-    /// written, so this subsumes the clear the mode owes the driver.
-    fn draw(&self, canvas: &mut Canvas) {
+    /// Horizontal half of the upsample for the pair of grid rows `j0`, `j0 + 1`.
+    fn fill_lines(&mut self, j0: usize) {
         let gw = self.gw;
+        let r0 = j0 * gw;
+        let r1 = r0 + gw;
+        let Self { col_i, col_w, shade, tint_idx, tint, line_a, line_b, line_c, .. } = self;
+        for x in 0..col_i.len() {
+            let i0 = col_i[x];
+            let wx = col_w[x];
+            line_a[x] = lerp(shade[r0 + i0], shade[r0 + i0 + 1], wx);
+            line_b[x] = lerp(shade[r1 + i0], shade[r1 + i0 + 1], wx);
+            // Chroma varies over whole cells, so nearest-neighbour here is free
+            // and indistinguishable once the density gradient is doing the work.
+            line_c[x] = tint[tint_idx[r0 + i0] as usize];
+        }
+    }
+
+    /// Bilinear upsample of the shaded density into the canvas. Every pixel is
+    /// written, so this subsumes the clear the mode owes the driver.
+    fn draw(&mut self, canvas: &mut Canvas) {
         let (w, h) = (canvas.w, canvas.h);
+        if canvas.px.len() != w * h || self.line_a.len() != w || self.row_j.len() != h {
+            return; // dimensions out of sync; `step` re-syncs before the next draw
+        }
+        let mut cached = usize::MAX;
         for y in 0..h {
             let j0 = self.row_j[y];
+            if j0 != cached {
+                self.fill_lines(j0);
+                cached = j0;
+            }
             let wy = self.row_w[y];
-            let r0 = j0 * gw;
-            let r1 = r0 + gw;
             let base = y * w;
+            let Self { line_a, line_b, line_c, .. } = self;
+            let dst = &mut canvas.px[base..base + w];
             for x in 0..w {
-                let i0 = self.col_i[x];
-                let wx = self.col_w[x];
-                let a = lerp(self.d[r0 + i0], self.d[r0 + i0 + 1], wx);
-                let b = lerp(self.d[r1 + i0], self.d[r1 + i0 + 1], wx);
-                let dv = lerp(a, b, wy);
-                // Soft knee rather than a hard clamp: a plume core should still
-                // separate from its shoulder after quantisation, and a saturating
-                // curve is what gives the dither something to band.
-                let inten = dv * 0.9 / (1.0 + dv * 0.75);
-                let tint = self.tint[self.tint_idx[r0 + i0] as usize];
-                canvas.px[base + x] = [tint[0] * inten, tint[1] * inten, tint[2] * inten];
+                let a = line_a[x];
+                let s = a + (line_b[x] - a) * wy;
+                let t = line_c[x];
+                dst[x] = [t[0] * s, t[1] * s, t[2] * s];
             }
         }
     }
@@ -996,11 +1078,14 @@ impl Mode for Fluid {
             self.diffuse((visc * dt * 24.0).clamp(0.0, 0.6));
         }
 
-        // 4. project *before* advecting, so the field parcels ride is already
-        //    divergence-free. One solve per frame is enough with this ordering.
+        // 4. Project *before* advecting, so the field every parcel rides is
+        //    already divergence-free — one solve per frame is enough with this
+        //    ordering. Scalars go first for the same reason: velocity
+        //    self-advection makes the field divergent again, and density carried
+        //    on a divergent field visibly bunches and thins.
         self.project();
-        self.advect_velocity(dt);
         self.advect_scalars(dt);
+        self.advect_velocity(dt);
 
         // 5. fade and colour
         self.finish_grid(diss);
@@ -1011,23 +1096,22 @@ impl Mode for Fluid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{Bands, N_BINS};
+    use crate::analysis::Bands;
 
     fn frame_silent() -> AudioFrame {
         AudioFrame::default()
     }
 
     fn frame_bass() -> AudioFrame {
-        let mut a = AudioFrame::default();
-        a.bands = Bands { sub: 0.9, bass: 1.0, mid: 0.2, treble: 0.1 };
-        for i in 0..N_BINS {
-            a.spectrum[i] = if i < 12 { 0.9 } else { 0.05 };
+        AudioFrame {
+            spectrum: std::array::from_fn(|i| if i < 12 { 0.9 } else { 0.05 }),
+            bands: Bands { sub: 0.9, bass: 1.0, mid: 0.2, treble: 0.1 },
+            rms: 0.8,
+            peak: 1.0,
+            onset: 0.6,
+            silent: false,
+            ..AudioFrame::default()
         }
-        a.rms = 0.8;
-        a.peak = 1.0;
-        a.onset = 0.6;
-        a.silent = false;
-        a
     }
 
     fn run(f: &mut Fluid, c: &mut Canvas, p: &Params, a: &AudioFrame, n: usize) {
@@ -1049,7 +1133,7 @@ mod tests {
         let mut f = Fluid::new();
         let p = Params::default();
         let a = frame_bass();
-        for &(w, h) in &[(1usize, 1usize), (3, 3), (640, 384), (1, 900), (4096, 4096), (16, 16)] {
+        for &(w, h) in &[(1usize, 1usize), (3, 3), (640, 384), (1, 900), (4096, 2160), (16, 16)] {
             f.resize(w, h);
             let mut c = Canvas::new(w, h);
             run(&mut f, &mut c, &p, &a, 3);
@@ -1107,30 +1191,31 @@ mod tests {
             p.damping = 0.8 + rng.f32() * 0.2;
             p.dissipation = 0.9 + rng.f32() * 0.1;
 
-            let mut a = AudioFrame::default();
-            a.bands = Bands {
-                sub: rng.f32(),
-                bass: rng.f32(),
-                mid: rng.f32(),
-                treble: rng.f32(),
+            let a = AudioFrame {
+                spectrum: std::array::from_fn(|_| rng.f32()),
+                bands: Bands {
+                    sub: rng.f32(),
+                    bass: rng.f32(),
+                    mid: rng.f32(),
+                    treble: rng.f32(),
+                },
+                onset: rng.f32(),
+                beat: rng.f32() < 0.1,
+                rms: rng.f32(),
+                silent: false,
+                ..AudioFrame::default()
             };
-            for i in 0..N_BINS {
-                a.spectrum[i] = rng.f32();
-            }
-            a.onset = rng.f32();
-            a.beat = rng.f32() < 0.1;
-            a.rms = rng.f32();
 
             // Occasional 200ms frame spike, the worst case the driver allows.
             let dt = if s % 37 == 0 { 0.2 } else { 0.004 + rng.f32() * 0.02 };
             f.step(dt, &a, &p, &mut c);
         }
-        assert!(f.d.iter().all(|x| x.is_finite() && *x >= 0.0 && *x <= DENS_CAP));
+        assert!(f.d.iter().all(|x| x.is_finite() && (0.0..=DENS_CAP).contains(x)));
         assert!(f.u.iter().all(|x| x.is_finite()));
         assert!(f.v.iter().all(|x| x.is_finite()));
         assert!(f.heat.iter().all(|x| x.is_finite() && *x <= TEMP_CAP));
         assert!(f.band.iter().all(|x| x.is_finite() && (0.0..=1.0).contains(x)));
-        assert!(c.px.iter().all(|q| q.iter().all(|x| x.is_finite() && *x >= 0.0 && *x < 10.0)));
+        assert!(c.px.iter().all(|q| q.iter().all(|x| x.is_finite() && (0.0..10.0).contains(x))));
     }
 
     #[test]
@@ -1177,7 +1262,7 @@ mod tests {
         let after = f.total_divergence();
         assert!(before > 0.0);
         assert!(
-            after < before * 0.1,
+            after < before * 0.05,
             "divergence {before} -> {after} (ratio {})",
             after / before
         );
@@ -1186,7 +1271,7 @@ mod tests {
         // that a blur would also hit.
         f.project();
         let after2 = f.total_divergence();
-        assert!(after2 < after * 0.9, "second solve did not improve: {after} -> {after2}");
+        assert!(after2 < after * 0.85, "second solve plateaued: {after} -> {after2}");
     }
 
     #[test]
@@ -1219,7 +1304,7 @@ mod tests {
         let after = f.total_divergence();
         let energy_after: f32 = f.u.iter().chain(f.v.iter()).map(|x| x * x).sum();
         assert!(
-            after < before * 0.05,
+            after < before * 0.03,
             "source field survived projection: {before} -> {after}"
         );
         assert!(
@@ -1242,7 +1327,7 @@ mod tests {
         f.project();
         let after = f.total_divergence();
         assert!(before > 0.0);
-        assert!(after < before * 0.2, "divergence {before} -> {after}");
+        assert!(after < before * 0.08, "divergence {before} -> {after}");
     }
 
     #[test]
@@ -1271,7 +1356,7 @@ mod tests {
     #[test]
     fn silence_without_emission_decays() {
         let mut f = Fluid::new();
-        let mut c = Canvas::new(320, 200);
+        let mut c = Canvas::new(240, 160);
         let mut p = Params::default();
         let a = frame_bass();
         run(&mut f, &mut c, &p, &a, 60);
@@ -1353,6 +1438,85 @@ mod tests {
         let mut c3 = Canvas::new(240, 160);
         run(&mut f3, &mut c3, &p, &a, 120);
         assert_ne!(f3.d, f1.d, "different seeds should give different fields");
+    }
+
+    #[test]
+    fn step_does_not_grow_any_buffer() {
+        // Every grid lives for the lifetime of a size; `step` swaps pointers and
+        // never allocates. Capacities are the observable proxy for that — if a
+        // buffer were being rebuilt per frame this would drift.
+        let mut f = Fluid::new();
+        let mut c = Canvas::new(200, 140);
+        let p = Params::default();
+        let a = frame_bass();
+        run(&mut f, &mut c, &p, &a, 5);
+        let caps = |f: &Fluid| -> Vec<usize> {
+            let mut v = vec![
+                f.u.capacity(),
+                f.v.capacity(),
+                f.u2.capacity(),
+                f.v2.capacity(),
+                f.d.capacity(),
+                f.d2.capacity(),
+                f.heat.capacity(),
+                f.heat2.capacity(),
+                f.band.capacity(),
+                f.band2.capacity(),
+                f.curl.capacity(),
+                f.shade.capacity(),
+                f.tint_idx.capacity(),
+                f.ncx.capacity(),
+                f.ncy.capacity(),
+                f.col_i.capacity(),
+                f.row_j.capacity(),
+                f.line_a.capacity(),
+                f.line_c.capacity(),
+                f.mg.capacity(),
+            ];
+            v.extend(f.mg.iter().flat_map(|l| [l.p.capacity(), l.b.capacity(), l.r.capacity()]));
+            v
+        };
+        let before = caps(&f);
+        run(&mut f, &mut c, &p, &a, 200);
+        assert_eq!(before, caps(&f));
+    }
+
+    #[test]
+    fn every_awkward_canvas_size_steps_cleanly() {
+        // The coarse noise lattice, the multigrid hierarchy and the resample
+        // tables all derive their extents from the canvas by different roundings.
+        // Sweeping odd sizes is the cheapest way to prove none of them ever
+        // indexes off the end of its buffer.
+        let p = Params::default();
+        let a = frame_bass();
+        let mut f = Fluid::new();
+        for w in [1usize, 2, 3, 7, 15, 16, 17, 31, 33, 64, 65, 127, 128, 129, 255, 401] {
+            for h in [1usize, 5, 13, 16, 19, 32, 63, 100, 257] {
+                f.resize(w, h);
+                let mut c = Canvas::new(w, h);
+                f.step(1.0 / 60.0, &a, &p, &mut c);
+                f.step(0.1, &a, &p, &mut c);
+                assert!(
+                    c.px.iter().all(|q| q.iter().all(|x| x.is_finite())),
+                    "non-finite output at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grid_cells_stay_roughly_square() {
+        // Per-axis clamping would squash the sim's aspect ratio on a wide canvas
+        // and the gas would drift visibly faster sideways than up.
+        let mut f = Fluid::new();
+        for &(w, h) in &[(640usize, 384usize), (1920, 1080), (3840, 800), (200, 1600)] {
+            f.resize(w, h);
+            let cw = w as f32 / (f.gw - 2) as f32;
+            let ch = h as f32 / (f.gh - 2) as f32;
+            let ratio = (cw / ch).max(ch / cw);
+            assert!(ratio < 1.25, "{w}x{h} -> {}x{} cells {cw:.2}x{ch:.2}", f.gw, f.gh);
+            assert!((f.gw - 2) * (f.gh - 2) <= MAX_CELLS);
+        }
     }
 
     #[test]

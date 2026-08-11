@@ -1,8 +1,11 @@
 //! The present pipeline: bloom → palette → dither → CRT post → terminal.
 //!
-//! The whole float path is linear light, matching `Canvas`; the only conversion
-//! to display space happens inside the dither (where the quantization has to be
-//! perceptually even) and at the final 8-bit write.
+//! Bloom runs in linear light, on the `Canvas` itself. The palette map is where
+//! the pipeline leaves linear light: the LUT is already gamma-encoded, so the
+//! dither's quantization is perceptually even without converting anything per
+//! pixel, and the 8-bit write at the end is a plain scale. Doing it the other
+//! way — keeping the working buffer linear and converting inside the dither and
+//! again at pack time — measured 3× slower for an identical image.
 //!
 //! Every buffer here is owned by the `Renderer` and reused, so a steady-state
 //! frame at 1900×1000 allocates nothing: at 60fps, allocating and touching ~30MB
@@ -12,6 +15,7 @@ use super::canvas::Canvas;
 use super::{dither, kitty, palette, post};
 use crate::analysis::AudioFrame;
 use crate::params::Params;
+use rayon::prelude::*;
 use std::io::Write;
 use std::time::Instant;
 
@@ -37,7 +41,7 @@ pub struct Renderer {
     bloom: post::Bloom,
     ditherer: dither::Ditherer,
 
-    /// Full-resolution linear working buffer (post-palette).
+    /// Full-resolution display-space working buffer (post-palette).
     work: Vec<[f32; 3]>,
     /// Gather source for chromatic aberration.
     scratch: Vec<[f32; 3]>,
@@ -180,6 +184,8 @@ impl Renderer {
             p.dither_scale,
             self.frame,
             p.dither_animate,
+            // The palette LUT already left linear light.
+            dither::Space::Perceptual,
         );
 
         post::aberration(&mut self.work, &mut self.scratch, w, h, p.aberration);
@@ -206,69 +212,76 @@ impl Renderer {
         out.write_all(&self.out)
     }
 
-    /// Canvas → graded, bloomed, palette-mapped linear RGB.
+    /// Canvas → graded, bloomed, palette-mapped display-space RGB.
     ///
-    /// This is the hottest loop in the program: it runs once per pixel per
-    /// frame, so the LUT, the gamma table and the bloom flag are all hoisted
-    /// out of it and there is no allocation, no bounds-checked 2D indexing and
-    /// no transcendental call inside.
+    /// The hottest loop in the program: it runs once per pixel per frame. The
+    /// LUT, the bloom rows and the loop bounds are all hoisted out of it, the
+    /// luminance→colour lookup is a single `sqrt` plus an indexed load, and the
+    /// rows are spread across cores — at 1900×1000 this pass alone is ~2M
+    /// iterations and was 60ms before any of that.
     fn palette_pass(&mut self, canvas: &Canvas) {
         let (w, h) = (canvas.w, canvas.h);
-        let g = palette::gamma();
         let lut = &self.lut;
-        let bloom_on = self.bloom.active();
+        let bloom = &self.bloom;
+        let bloom_on = bloom.active();
         let src = &canvas.px[..w * h];
         let dst = &mut self.work[..w * h];
 
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let s = src[i];
-                // Modes may emit NaN (a diverging attractor, a divide by zero
-                // in the fluid solver); one bad pixel must not poison a frame.
-                let mut r = if s[0].is_finite() { s[0].max(0.0) } else { 0.0 };
-                let mut gg = if s[1].is_finite() { s[1].max(0.0) } else { 0.0 };
-                let mut b = if s[2].is_finite() { s[2].max(0.0) } else { 0.0 };
-                if bloom_on {
-                    let bl = self.bloom.sample(x, y);
-                    r += bl[0];
-                    gg += bl[1];
-                    b += bl[2];
+        dst.par_chunks_mut(w)
+            .zip(src.par_chunks(w))
+            .enumerate()
+            .for_each(|(y, (drow, srow))| {
+                let brow = if bloom_on { Some(bloom.row(y)) } else { None };
+                for (x, (o, s)) in drow.iter_mut().zip(srow.iter()).enumerate() {
+                    // Modes may emit NaN (a diverging attractor, a divide by
+                    // zero in the fluid solver); one bad pixel must not poison
+                    // a whole frame.
+                    let mut r = if s[0].is_finite() { s[0].max(0.0) } else { 0.0 };
+                    let mut gg = if s[1].is_finite() { s[1].max(0.0) } else { 0.0 };
+                    let mut b = if s[2].is_finite() { s[2].max(0.0) } else { 0.0 };
+                    if let Some(br) = &brow {
+                        let bl = br.sample(x);
+                        r += bl[0];
+                        gg += bl[1];
+                        b += bl[2];
+                    }
+
+                    let lum = LUM[0] * r + LUM[1] * gg + LUM[2] * b;
+                    let base = lut.get_lum(lum);
+
+                    let max = r.max(gg).max(b);
+                    let min = r.min(gg).min(b);
+                    let sat = if max > 1e-5 { (max - min) / max } else { 0.0 };
+                    let mix = sat * CHROMA_KEEP;
+                    *o = if mix > 1e-3 && lum > 1e-5 {
+                        // Tint the ramp colour by the source's own colour
+                        // ratio. The ratio is luminance-normalized, so this
+                        // shifts hue without moving brightness off the ramp.
+                        let inv = 1.0 / lum;
+                        [
+                            base[0] * (1.0 + mix * ((r * inv).min(CHROMA_RATIO_MAX) - 1.0)),
+                            base[1] * (1.0 + mix * ((gg * inv).min(CHROMA_RATIO_MAX) - 1.0)),
+                            base[2] * (1.0 + mix * ((b * inv).min(CHROMA_RATIO_MAX) - 1.0)),
+                        ]
+                    } else {
+                        base
+                    };
                 }
-
-                let lum = LUM[0] * r + LUM[1] * gg + LUM[2] * b;
-                let base = lut.get(g.encode(lum));
-
-                let max = r.max(gg).max(b);
-                let min = r.min(gg).min(b);
-                let sat = if max > 1e-5 { (max - min) / max } else { 0.0 };
-                let mix = sat * CHROMA_KEEP;
-                dst[i] = if mix > 1e-3 && lum > 1e-5 {
-                    // Tint the ramp colour by the source's own colour ratio.
-                    // The ratio is luminance-normalized, so this changes hue
-                    // without moving brightness off the ramp.
-                    let inv = 1.0 / lum;
-                    [
-                        base[0] * (1.0 + mix * ((r * inv).min(CHROMA_RATIO_MAX) - 1.0)),
-                        base[1] * (1.0 + mix * ((gg * inv).min(CHROMA_RATIO_MAX) - 1.0)),
-                        base[2] * (1.0 + mix * ((b * inv).min(CHROMA_RATIO_MAX) - 1.0)),
-                    ]
-                } else {
-                    base
-                };
-            }
-        }
+            });
     }
 
     fn pack_rgb(&mut self, w: usize, h: usize) {
-        let g = palette::gamma();
         let src = &self.work[..w * h];
         let dst = &mut self.rgb[..w * h * 3];
-        for (px, o) in src.iter().zip(dst.chunks_exact_mut(3)) {
-            o[0] = g.encode_u8(px[0]);
-            o[1] = g.encode_u8(px[1]);
-            o[2] = g.encode_u8(px[2]);
-        }
+        dst.par_chunks_mut(w * 3)
+            .zip(src.par_chunks(w))
+            .for_each(|(drow, srow)| {
+                for (px, o) in srow.iter().zip(drow.chunks_exact_mut(3)) {
+                    o[0] = to_u8(px[0]);
+                    o[1] = to_u8(px[1]);
+                    o[2] = to_u8(px[2]);
+                }
+            });
     }
 
     fn emit_kitty(&mut self, w: usize, h: usize) {
@@ -291,7 +304,6 @@ impl Renderer {
     fn emit_half_blocks(&mut self, w: usize, h: usize) {
         let (cols, rows) = self.grid;
         let (cols, rows) = (cols.max(1) as usize, rows.max(1) as usize);
-        let g = palette::gamma();
 
         if self.cells.len() != cols * rows {
             self.cells.clear();
@@ -319,12 +331,12 @@ impl Renderer {
                 let up = self.work[y0.min(h - 1) * w + x.min(w - 1)];
                 let lo = self.work[y1.min(h - 1) * w + x.min(w - 1)];
                 let cell: Cell = [
-                    g.encode_u8(up[0]),
-                    g.encode_u8(up[1]),
-                    g.encode_u8(up[2]),
-                    g.encode_u8(lo[0]),
-                    g.encode_u8(lo[1]),
-                    g.encode_u8(lo[2]),
+                    to_u8(up[0]),
+                    to_u8(up[1]),
+                    to_u8(up[2]),
+                    to_u8(lo[0]),
+                    to_u8(lo[1]),
+                    to_u8(lo[2]),
                 ];
                 let idx = r * cols + c;
                 if !self.valid || self.cells[idx] != cell {
@@ -358,39 +370,56 @@ impl Renderer {
         self.out.extend_from_slice(b"\x1b[0m");
     }
 
-    /// One-line status at the top-left. Cheap: a fixed-width line of ASCII with
-    /// an opaque background so it stays legible over the image.
+    /// One-line status at the top-left, written straight into the frame buffer.
+    ///
+    /// Deliberately ASCII: the line is padded to a fixed width so a shrinking
+    /// value cannot leave stale characters behind, and that padding is only
+    /// exact if one byte is one cell.
     fn draw_hud(&mut self, p: &Params, audio: &AudioFrame) {
-        use std::fmt::Write as _;
-        let mut line = String::with_capacity(64);
-        let bpm = audio.bpm;
-        let _ = write!(
-            line,
-            " {} · {:.0}fps · {} · {} · {}",
-            p.mode,
-            self.fps.clamp(0.0, 999.0),
-            if bpm > 1.0 { format!("{bpm:.0}bpm") } else { "--bpm".to_string() },
-            p.palette,
-            p.dither_kernel,
-        );
-        // Pad so a shrinking line cannot leave stale characters behind.
-        while line.len() < 52 {
-            line.push(' ');
-        }
-
+        const WIDTH: usize = 56;
         self.out.extend_from_slice(b"\x1b[H\x1b[48;2;12;12;16m\x1b[38;2;210;210;220m");
-        self.out.extend_from_slice(line.as_bytes());
+        let start = self.out.len();
+        let _ = write!(
+            self.out,
+            " {} | {:>3.0} fps | ",
+            p.mode,
+            self.fps.clamp(0.0, 999.0)
+        );
+        if audio.bpm > 1.0 {
+            let _ = write!(self.out, "{:>3.0} bpm", audio.bpm);
+        } else {
+            self.out.extend_from_slice(b"--- bpm");
+        }
+        let _ = write!(self.out, " | {} | {}", p.palette, p.dither_kernel);
+        let mut n = self.out.len() - start;
+        while n < WIDTH {
+            self.out.push(b' ');
+            n += 1;
+        }
         self.out.extend_from_slice(b"\x1b[0m");
 
         // The half-block cache does not know those cells were overwritten, so
         // dirty them; otherwise toggling the HUD off would leave it on screen.
         if !self.use_kitty && !self.cells.is_empty() {
             let cols = self.grid.0.max(1) as usize;
-            let n = cols.min(line.len()).min(self.cells.len());
+            let n = cols.min(n).min(self.cells.len());
             for c in self.cells[..n].iter_mut() {
                 *c = [0xFF; 6];
             }
         }
+    }
+}
+
+/// Display-space float → 8-bit. The buffer is already gamma-encoded here, so
+/// this is a scale and a round; non-finite values read as black.
+#[inline(always)]
+fn to_u8(v: f32) -> u8 {
+    if !(v > 0.0) {
+        0
+    } else if v >= 1.0 {
+        255
+    } else {
+        (v * 255.0 + 0.5) as u8
     }
 }
 
@@ -655,6 +684,49 @@ mod tests {
             r.present(&c, &p, &a, 0.0, &mut sink).expect("write");
             assert_eq!(r.rgb.len(), w * h * 3);
         }
+    }
+
+    /// Per-stage timing, to find out where a frame goes.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_stages() {
+        const W: usize = 1900;
+        const H: usize = 1000;
+        let n: usize = 40;
+        let mut c = Canvas::new(W, H);
+        for (i, px) in c.px.iter_mut().enumerate() {
+            let (x, y) = ((i % W) as f32 / W as f32, (i / W) as f32 / H as f32);
+            *px = [x * 1.7, y, (1.0 - x) * (1.0 - y) * 2.0];
+        }
+        let mut p = Params::default();
+        p.bloom = 0.4;
+        p.vignette = 0.25;
+        let mut r = renderer(true);
+        let a = AudioFrame::default();
+        let mut sink = Vec::new();
+        r.present(&c, &p, &a, 0.0, &mut sink).expect("w");
+
+        macro_rules! time {
+            ($label:expr, $body:expr) => {{
+                let t0 = Instant::now();
+                for _ in 0..n {
+                    $body;
+                }
+                println!("{:>16}: {:6.2} ms", $label, t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+            }};
+        }
+        time!("bloom", r.bloom.prepare(&c, 0.4));
+        time!("palette", r.palette_pass(&c));
+        let sp = dither::Space::Perceptual;
+        time!("dither b8", r.ditherer.apply(&mut r.work, W, H, dither::Kernel::Bayer8, 6.0, 1.0, 1, false, sp));
+        time!("dither floyd", r.ditherer.apply(&mut r.work, W, H, dither::Kernel::Floyd, 6.0, 1.0, 1, false, sp));
+        time!("vignette", post::vignette(&mut r.work, W, H, 0.25));
+        time!("pack_rgb", r.pack_rgb(W, H));
+        time!("kitty emit", {
+            r.out.clear();
+            kitty::frame(&mut r.out, &r.rgb, W, H, 237, 62, 1);
+        });
+        println!("             out: {} bytes", r.out.len());
     }
 
     /// Timing harness: `cargo test --release -- --ignored --nocapture bench_present`.

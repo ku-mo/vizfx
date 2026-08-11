@@ -7,10 +7,18 @@
 //! the look on a terminal.
 
 use super::Canvas;
+use rayon::prelude::*;
 
 /// Linear values above this contribute to bloom. Modes routinely push well past
 /// 1.0 where they overlap, so the bright pass has real headroom to select from.
 const BLOOM_THRESHOLD: f32 = 0.5;
+
+/// The glow chain runs at 1/4 resolution (then 1/8 and 1/16). A glow has no
+/// high-frequency content by construction, so the only thing full resolution
+/// would buy is four times the memory traffic in the most expensive stage of
+/// the frame; the bilinear upsample on the way out hides the difference.
+const BLOOM_SHIFT: usize = 2;
+const BLOOM_DIV: usize = 1 << BLOOM_SHIFT;
 
 struct Level {
     w: usize,
@@ -63,39 +71,44 @@ impl Bloom {
     /// used. The result lives at half resolution.
     pub fn prepare(&mut self, canvas: &Canvas, strength: f32) -> bool {
         self.active = false;
-        if !(strength > 0.0) || canvas.w < 4 || canvas.h < 4 {
+        if !(strength > 0.0) || canvas.w < 2 * BLOOM_DIV || canvas.h < 2 * BLOOM_DIV {
             return false;
         }
-        let (mut w, mut h) = (canvas.w / 2, canvas.h / 2);
+        let (mut w, mut h) = (canvas.w / BLOOM_DIV, canvas.h / BLOOM_DIV);
         for i in 0..3 {
             self.levels[i].resize(w.max(1), h.max(1));
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
 
-        // Level 0: bright-pass while downsampling. Sanitizing here means the
-        // one full-resolution read of the canvas also filters out any NaN a
-        // mode may have produced.
+        // Level 0: bright-pass while downsampling. This is the only pass that
+        // reads the canvas at full resolution, so it is the one worth spreading
+        // across cores; sanitizing here also keeps any NaN a mode produced from
+        // spreading through the blur.
         {
             let l0 = &mut self.levels[0];
-            for y in 0..l0.h {
-                for x in 0..l0.w {
+            let (cw, ch, cpx) = (canvas.w, canvas.h, &canvas.px);
+            let lw = l0.w;
+            let norm = 1.0 / (BLOOM_DIV * BLOOM_DIV) as f32;
+            l0.px.par_chunks_mut(lw).enumerate().for_each(|(y, row)| {
+                for (x, o) in row.iter_mut().enumerate() {
                     let mut acc = [0.0f32; 3];
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let p = canvas.get(2 * x + dx, 2 * y + dy);
-                        for c in 0..3 {
-                            let v = p[c];
-                            if v.is_finite() {
-                                acc[c] += v * 0.25;
+                    for sy in BLOOM_DIV * y..BLOOM_DIV * (y + 1) {
+                        let base = sy.min(ch - 1) * cw;
+                        for sx in BLOOM_DIV * x..BLOOM_DIV * (x + 1) {
+                            let p = cpx[base + sx.min(cw - 1)];
+                            for c in 0..3 {
+                                if p[c].is_finite() {
+                                    acc[c] += p[c] * norm;
+                                }
                             }
                         }
                     }
-                    let o = &mut l0.px[y * l0.w + x];
                     for c in 0..3 {
                         o[c] = (acc[c] - BLOOM_THRESHOLD).max(0.0);
                     }
                 }
-            }
+            });
         }
 
         for i in 1..3 {
@@ -111,11 +124,11 @@ impl Bloom {
         }
         // Fold the user strength in once here rather than per sampled pixel.
         let s = strength.min(8.0);
-        for p in self.levels[0].px.iter_mut() {
+        self.levels[0].px.par_iter_mut().for_each(|p| {
             p[0] *= s;
             p[1] *= s;
             p[2] *= s;
-        }
+        });
         self.active = true;
         true
     }
@@ -124,69 +137,96 @@ impl Bloom {
         self.active
     }
 
-    /// Bilinear sample of the half-resolution glow at full-resolution pixel
-    /// `(x, y)`. Nearest sampling here shows the half-res grid on hard edges.
+    /// Bilinear sample of the reduced-resolution glow at full-resolution pixel
+    /// `(x, y)`. Nearest sampling here shows the glow buffer's grid on edges.
     #[inline]
     pub fn sample(&self, x: usize, y: usize) -> [f32; 3] {
+        self.row(y).sample(x)
+    }
+
+    /// The two glow rows straddling full-resolution row `y`, with the vertical
+    /// weight resolved. Everything y-dependent is hoisted out of the pixel loop.
+    #[inline]
+    pub fn row(&self, y: usize) -> BloomRow<'_> {
         let l = &self.levels[0];
-        let fx = (x as f32 - 0.5) * 0.5;
-        let fy = (y as f32 - 0.5) * 0.5;
-        let x0 = fx.max(0.0) as usize;
+        let fy = (y as f32 + 0.5) / BLOOM_DIV as f32 - 0.5;
         let y0 = fy.max(0.0) as usize;
-        let x1 = (x0 + 1).min(l.w - 1);
+        let y0 = y0.min(l.h - 1);
         let y1 = (y0 + 1).min(l.h - 1);
+        BloomRow {
+            top: &l.px[y0 * l.w..y0 * l.w + l.w],
+            bot: &l.px[y1 * l.w..y1 * l.w + l.w],
+            ty: (fy - y0 as f32).clamp(0.0, 1.0),
+        }
+    }
+}
+
+pub struct BloomRow<'a> {
+    top: &'a [[f32; 3]],
+    bot: &'a [[f32; 3]],
+    ty: f32,
+}
+
+impl BloomRow<'_> {
+    #[inline(always)]
+    pub fn sample(&self, x: usize) -> [f32; 3] {
+        let w = self.top.len();
+        let fx = (x as f32 + 0.5) / BLOOM_DIV as f32 - 0.5;
+        let x0 = (fx.max(0.0) as usize).min(w - 1);
+        let x1 = (x0 + 1).min(w - 1);
         let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-        let (a, b) = (l.px[y0 * l.w + x0], l.px[y0 * l.w + x1]);
-        let (c, d) = (l.px[y1 * l.w + x0], l.px[y1 * l.w + x1]);
+        let (a, b) = (self.top[x0], self.top[x1]);
+        let (c, d) = (self.bot[x0], self.bot[x1]);
         let mut out = [0.0f32; 3];
         for i in 0..3 {
-            let top = a[i] + (b[i] - a[i]) * tx;
-            let bot = c[i] + (d[i] - c[i]) * tx;
-            out[i] = top + (bot - top) * ty;
+            let t = a[i] + (b[i] - a[i]) * tx;
+            let u = c[i] + (d[i] - c[i]) * tx;
+            out[i] = t + (u - t) * self.ty;
         }
         out
     }
 }
 
 fn downsample(src: &Level, dst: &mut Level) {
-    for y in 0..dst.h {
-        for x in 0..dst.w {
+    let (sw, sh, spx) = (src.w, src.h, &src.px);
+    dst.px.par_chunks_mut(dst.w).enumerate().for_each(|(y, row)| {
+        let y0 = (2 * y).min(sh - 1) * sw;
+        let y1 = (2 * y + 1).min(sh - 1) * sw;
+        for (x, o) in row.iter_mut().enumerate() {
+            let x0 = (2 * x).min(sw - 1);
+            let x1 = (2 * x + 1).min(sw - 1);
             let mut acc = [0.0f32; 3];
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let sx = (2 * x + dx).min(src.w - 1);
-                let sy = (2 * y + dy).min(src.h - 1);
-                let p = src.px[sy * src.w + sx];
+            for p in [spx[y0 + x0], spx[y0 + x1], spx[y1 + x0], spx[y1 + x1]] {
                 for c in 0..3 {
                     acc[c] += p[c] * 0.25;
                 }
             }
-            dst.px[y * dst.w + x] = acc;
+            *o = acc;
         }
-    }
+    });
 }
 
 fn upsample_add(src: &Level, dst: &mut Level, k: f32) {
-    for y in 0..dst.h {
-        let sy = (y / 2).min(src.h - 1);
-        let sy1 = (sy + 1).min(src.h - 1);
+    let (sw, sh, spx) = (src.w, src.h, &src.px);
+    dst.px.par_chunks_mut(dst.w).enumerate().for_each(|(y, drow)| {
+        let sy = (y / 2).min(sh - 1);
+        let sy1 = (sy + 1).min(sh - 1);
         let ty = if y % 2 == 0 { 0.25 } else { 0.75 };
-        for x in 0..dst.w {
-            let sx = (x / 2).min(src.w - 1);
-            let sx1 = (sx + 1).min(src.w - 1);
+        for (x, o) in drow.iter_mut().enumerate() {
+            let sx = (x / 2).min(sw - 1);
+            let sx1 = (sx + 1).min(sw - 1);
             let tx = if x % 2 == 0 { 0.25 } else { 0.75 };
-            let a = src.px[sy * src.w + sx];
-            let b = src.px[sy * src.w + sx1];
-            let c = src.px[sy1 * src.w + sx];
-            let d = src.px[sy1 * src.w + sx1];
-            let o = &mut dst.px[y * dst.w + x];
+            let a = spx[sy * sw + sx];
+            let b = spx[sy * sw + sx1];
+            let c = spx[sy1 * sw + sx];
+            let d = spx[sy1 * sw + sx1];
             for i in 0..3 {
                 let top = a[i] + (b[i] - a[i]) * tx;
                 let bot = c[i] + (d[i] - c[i]) * tx;
                 o[i] += (top + (bot - top) * ty) * k;
             }
         }
-    }
+    });
 }
 
 /// Separable [1 4 6 4 1]/16 blur with clamped edges.
@@ -194,31 +234,38 @@ fn blur(l: &mut Level, tmp: &mut Level) {
     const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
     tmp.resize(l.w, l.h);
     let (w, h) = (l.w, l.h);
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0f32; 3];
-            for (i, k) in K.iter().enumerate() {
-                let sx = (x as isize + i as isize - 2).clamp(0, w as isize - 1) as usize;
-                let p = l.px[y * w + sx];
-                for c in 0..3 {
-                    acc[c] += p[c] * k;
+    {
+        let src = &l.px;
+        tmp.px.par_chunks_mut(w).enumerate().for_each(|(y, drow)| {
+            let row = &src[y * w..y * w + w];
+            for (x, o) in drow.iter_mut().enumerate() {
+                let mut acc = [0.0f32; 3];
+                for (i, k) in K.iter().enumerate() {
+                    let sx = (x as isize + i as isize - 2).clamp(0, w as isize - 1) as usize;
+                    let p = row[sx];
+                    for c in 0..3 {
+                        acc[c] += p[c] * k;
+                    }
                 }
+                *o = acc;
             }
-            tmp.px[y * w + x] = acc;
-        }
+        });
     }
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0f32; 3];
-            for (i, k) in K.iter().enumerate() {
-                let sy = (y as isize + i as isize - 2).clamp(0, h as isize - 1) as usize;
-                let p = tmp.px[sy * w + x];
-                for c in 0..3 {
-                    acc[c] += p[c] * k;
+    {
+        let src = &tmp.px;
+        l.px.par_chunks_mut(w).enumerate().for_each(|(y, drow)| {
+            for (x, o) in drow.iter_mut().enumerate() {
+                let mut acc = [0.0f32; 3];
+                for (i, k) in K.iter().enumerate() {
+                    let sy = (y as isize + i as isize - 2).clamp(0, h as isize - 1) as usize;
+                    let p = src[sy * w + x];
+                    for c in 0..3 {
+                        acc[c] += p[c] * k;
+                    }
                 }
+                *o = acc;
             }
-            l.px[y * w + x] = acc;
-        }
+        });
     }
 }
 
@@ -233,16 +280,16 @@ pub fn scanlines(buf: &mut [[f32; 3]], w: usize, h: usize, strength: f32) {
         return;
     }
     let k = 1.0 - 0.75 * strength.clamp(0.0, 1.0);
-    let len = buf.len();
-    let mut y = 1;
-    while y < h {
-        for p in buf[y * w..(y * w + w).min(len)].iter_mut() {
-            p[0] *= k;
-            p[1] *= k;
-            p[2] *= k;
+    let n = (w * h).min(buf.len());
+    buf[..n].par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        if y % 2 == 1 {
+            for p in row.iter_mut() {
+                p[0] *= k;
+                p[1] *= k;
+                p[2] *= k;
+            }
         }
-        y += 2;
-    }
+    });
 }
 
 /// Radial chromatic aberration: red is pushed outward and blue inward, with the
@@ -265,22 +312,21 @@ pub fn aberration(
     let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
     // Scale with resolution so the effect looks the same at any canvas size.
     let k = amount * (w.max(h) as f32) / 400.0;
-    for y in 0..h {
-        for x in 0..w {
+    buf[..n].par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let dy = y as f32 - cy;
+        for (x, o) in row.iter_mut().enumerate() {
             let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
             let sr = |off: f32, c: usize| -> f32 {
                 let sx = (x as f32 + dx * off).clamp(0.0, w as f32 - 1.0) as usize;
                 let sy = (y as f32 + dy * off).clamp(0.0, h as f32 - 1.0) as usize;
                 s[sy * w + sx][c]
             };
-            let o = &mut buf[y * w + x];
             // The offsets are a fraction of the distance from centre, so the
             // sampling radius grows linearly outward with no per-pixel sqrt.
             o[0] = sr(k * 0.004, 0);
             o[2] = sr(-k * 0.004, 2);
         }
-    }
+    });
 }
 
 /// Smooth radial darkening towards the corners.
@@ -291,20 +337,19 @@ pub fn vignette(buf: &mut [[f32; 3]], w: usize, h: usize, amount: f32) {
     let amount = amount.clamp(0.0, 1.0);
     let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
     let inv = 1.0 / (cx * cx + cy * cy);
-    for y in 0..h {
+    buf[..w * h].par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let dy = y as f32 - cy;
-        for x in 0..w {
+        for (x, p) in row.iter_mut().enumerate() {
             let dx = x as f32 - cx;
             // r2 is 0 at the centre and 1 at the corners.
             let r2 = (dx * dx + dy * dy) * inv;
             let t = (r2 * 1.15 - 0.15).clamp(0.0, 1.0);
             let k = 1.0 - amount * t * t * (3.0 - 2.0 * t);
-            let p = &mut buf[y * w + x];
             p[0] *= k;
             p[1] *= k;
             p[2] *= k;
         }
-    }
+    });
 }
 
 /// Full-frame additive white. `amount` is the already-decayed envelope.

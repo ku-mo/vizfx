@@ -6,8 +6,11 @@
 //! applied while building the LUT, also in display space, because that is where
 //! those operations match what a user expects from the sliders.
 //!
-//! The LUT is finally stored in *linear* light: everything downstream of the
-//! palette (dither, CRT post) works in linear RGB, matching `Canvas`.
+//! The LUT stays in display space, and so does everything downstream of it: the
+//! palette map is the point where the pipeline leaves linear light. Dither has
+//! to quantize in a perceptual space anyway, and doing the conversion once here
+//! — for 256 LUT entries instead of six times per pixel — is what makes the
+//! frame budget at 1900×1000.
 //!
 //! Building costs ~256 HSV round-trips, so it is done only when one of the
 //! grading inputs actually changes rather than per pixel or per frame.
@@ -393,9 +396,17 @@ struct Key {
     con: i32,
 }
 
-/// A graded ramp sampled to `LUT_N` entries of **linear** RGB.
+/// A graded ramp sampled to `LUT_N` entries of display-space RGB.
 pub struct Lut {
     lin: Vec<[f32; 3]>,
+    /// The same ramp resampled against `sqrt(linear luminance)`.
+    ///
+    /// The palette pass has to turn a linear luminance into a ramp position,
+    /// which is a gamma encode followed by a lookup. Pre-composing the encode
+    /// into the table leaves one `sqrt` and one indexed load per pixel — and
+    /// `sqrt` of the luminance is a good sampling parameter for the ramp in its
+    /// own right, since the sRGB curve is nearly linear in it.
+    sq: Box<[[f32; 3]; LUT_N]>,
     key: Key,
     built: bool,
 }
@@ -408,7 +419,12 @@ impl Default for Lut {
 
 impl Lut {
     pub fn new() -> Self {
-        Self { lin: vec![[0.0; 3]; LUT_N], key: Key::default(), built: false }
+        Self {
+            lin: vec![[0.0; 3]; LUT_N],
+            sq: Box::new([[0.0; 3]; LUT_N]),
+            key: Key::default(),
+            built: false,
+        }
     }
 
     /// Rebuild if any grading input changed. `t` is the elapsed time driving
@@ -436,25 +452,43 @@ impl Lut {
             p.contrast.max(0.0),
         );
         for (i, out) in self.lin.iter_mut().enumerate() {
-            let c = grade(
+            *out = grade(
                 sample_stops(stops, i as f32 / (LUT_N - 1) as f32),
                 hue,
                 sat,
                 bri,
                 con,
             );
-            *out = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2])];
+        }
+        for (i, out) in self.sq.iter_mut().enumerate() {
+            // Entry i stands for a linear luminance of (i/255)², so the ramp is
+            // read at the display-space position that luminance maps to.
+            let u = i as f32 / (LUT_N - 1) as f32;
+            let t = linear_to_srgb(u * u);
+            *out = grade(sample_stops(stops, t), hue, sat, bri, con);
         }
         self.key = key;
         self.built = true;
         true
     }
 
-    /// Linear-light colour for a perceptual position `t` in 0..1.
+    /// Display-space colour for a perceptual position `t` in 0..1.
     #[inline(always)]
     pub fn get(&self, t: f32) -> [f32; 3] {
         let i = (t * (LUT_N - 1) as f32 + 0.5) as usize;
         self.lin[i.min(LUT_N - 1)]
+    }
+
+    /// Display-space colour for a **linear luminance**. This is the form the
+    /// per-pixel palette map uses.
+    #[inline(always)]
+    pub fn get_lum(&self, lum: f32) -> [f32; 3] {
+        if !(lum > 0.0) {
+            // Also catches NaN.
+            return self.sq[0];
+        }
+        let i = (lum.sqrt() * (LUT_N - 1) as f32) as usize;
+        self.sq[i.min(LUT_N - 1)]
     }
 
     pub fn entries(&self) -> &[[f32; 3]] {

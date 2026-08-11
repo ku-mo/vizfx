@@ -55,6 +55,13 @@ const FLUX_HIST: usize = 64;
 const BEAT_REFRACTORY: f32 = 0.1;
 /// How long the loudness envelope must stay under the gate before we call it silence.
 const SILENCE_HOLD: f32 = 0.4;
+/// Peak amplitude below which a window carries no signal at all — -100 dBFS is far
+/// under any dither, let alone anything audible.
+const ABS_SILENCE: f32 = 1e-5;
+/// How long the input must stay under `ABS_SILENCE` before the hard gate fires.
+/// Longer than the gap between beats at 60 BPM's subdivision, shorter than anyone
+/// would notice the visuals still moving.
+const DEAD_HOLD: f32 = 0.75;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Bands {
@@ -144,6 +151,7 @@ pub struct Analyzer {
     agc_ceil: f32,
     level: f32,
     quiet_t: f32,
+    dead_t: f32,
     rms: f32,
     peak: f32,
 
@@ -234,6 +242,7 @@ impl Analyzer {
             agc_ceil: DB_CEIL_MIN,
             level: 0.0,
             quiet_t: SILENCE_HOLD,
+            dead_t: DEAD_HOLD,
             rms: 0.0,
             peak: 0.0,
             onset: 0.0,
@@ -264,8 +273,8 @@ impl Analyzer {
         let (rms_lin, peak_lin) = self.time_domain();
         let rms_n = db_unit(rms_lin);
 
-        // The silence gate runs off a slow envelope, not the instantaneous level:
-        // the gap between two kick drums is otherwise long enough to read as silence.
+        // The soft gate runs off a slow envelope, not the instantaneous level: the
+        // gap between two kick drums is otherwise long enough to read as silence.
         self.level = slew(self.level, rms_n, dt, 0.01, 0.4);
         let gate = (p.noise_floor * 0.5).max(0.004);
         if self.level <= gate {
@@ -273,7 +282,18 @@ impl Analyzer {
         } else {
             self.quiet_t = 0.0;
         }
-        if self.quiet_t >= SILENCE_HOLD {
+        // Hard gate. A monitor of an idle digital sink delivers exact zeros, and the
+        // envelope alone takes a couple of seconds to fall from a loud passage down
+        // through the gate — seconds during which the auto-gain is chasing the input
+        // down and amplifying nothing. Below `ABS_SILENCE` there is no signal at any
+        // gain, so stop pretending there is. The hold is longer than the gap between
+        // beats at any tempo, so percussive material never trips it.
+        if peak_lin > ABS_SILENCE {
+            self.dead_t = 0.0;
+        } else {
+            self.dead_t += dt;
+        }
+        if self.quiet_t >= SILENCE_HOLD || self.dead_t >= DEAD_HOLD {
             self.go_silent();
             return AudioFrame::default();
         }
@@ -764,6 +784,62 @@ mod tests {
         assert!(f.waveform.iter().all(|v| *v == 0.0));
         assert_eq!((f.rms, f.peak, f.onset, f.bpm), (0.0, 0.0, 0.0, 0.0));
         assert!(!f.beat);
+    }
+
+    /// The dangerous case is not a fresh analyzer seeing silence, it is an analyzer
+    /// that has fully adapted to a loud mix and then loses its input. The auto-gain
+    /// ceiling, the flux median and the onset envelope are all still wound up, and
+    /// nothing may come of that.
+    #[test]
+    fn silence_after_loud_material_collapses_within_a_second() {
+        let mut rng = 0xDEAD_BEEFu32;
+        let mut loud = move |n: usize| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (rng >> 8) as f32 / 8_388_608.0 - 1.0;
+            let bass = (std::f32::consts::TAU * 55.0 * n as f32 / SAMPLE_RATE).sin();
+            0.5 * bass + 0.3 * noise
+        };
+        let mut h = Harness::new();
+        let hot = h.run(300, &mut loud); // 5 s: everything is adapted
+        assert!(!hot.silent && hot.rms > 0.3, "setup did not get loud: {hot:?}");
+
+        // One second to settle, then five seconds that must stay dead.
+        h.run(60, &mut |_| 0.0);
+        for i in 0..300 {
+            let f = h.step(&mut |_| 0.0);
+            assert!(f.silent, "frame {i} after silence is not silent: {f:?}");
+            assert_sane(&f);
+            assert_eq!((f.rms, f.peak, f.onset, f.bpm, f.beat), (0.0, 0.0, 0.0, 0.0, false));
+            for (n, v) in [
+                ("sub", f.bands.sub),
+                ("bass", f.bands.bass),
+                ("mid", f.bands.mid),
+                ("treble", f.bands.treble),
+            ] {
+                assert!(v < 0.05, "{n} = {v} on silence at frame {i}");
+            }
+            assert!(f.spectrum.iter().all(|v| *v == 0.0));
+        }
+    }
+
+    /// The auto-gain must not be able to find a picture in dither. -120 dBFS is
+    /// below the resolution of any real source.
+    #[test]
+    fn inaudible_dither_is_treated_as_silence() {
+        let mut rng = 0x0BAD_F00Du32;
+        let mut dither = move |_| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((rng >> 8) as f32 / 8_388_608.0 - 1.0) * 1e-6
+        };
+        let mut h = Harness::new();
+        h.run(180, &mut sine(220.0, 0.6));
+        h.run(120, &mut dither);
+        for _ in 0..120 {
+            let f = h.step(&mut dither);
+            assert!(f.silent, "dither at -120 dBFS was lifted out of silence: {f:?}");
+            assert!(f.spectrum.iter().all(|v| *v == 0.0));
+            assert!(f.bands.sub < 0.05 && f.bands.treble < 0.05);
+        }
     }
 
     #[test]

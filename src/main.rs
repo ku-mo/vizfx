@@ -103,8 +103,12 @@ fn run(engine: &mut audio::AudioEngine, shared: Arc<RwLock<Params>>) -> Result<(
         let frame_budget = Duration::from_secs_f32(1.0 / p.target_fps.clamp(10.0, 240.0));
         let frame_start = Instant::now();
 
-        if !pump_input(&shared)? {
+        let input = pump_input(&shared)?;
+        if input.quit {
             break;
+        }
+        if input.toggle_hud {
+            renderer.set_hud(!renderer.hud());
         }
 
         // Terminal geometry can change under us at any time.
@@ -154,9 +158,11 @@ fn run(engine: &mut audio::AudioEngine, shared: Arc<RwLock<Params>>) -> Result<(
             fps = fps_frames as f32 / fps_accum;
             fps_accum = 0.0;
             fps_frames = 0;
-            web::report_telemetry(fps, &audio);
         }
-        let _ = fps;
+        // Report every frame, not just when the FPS average rolls over: this is a
+        // handful of relaxed atomic stores, and `beat` is only true for the single
+        // frame it fires on — sampling it at 2Hz would drop most beats entirely.
+        web::report_telemetry(fps, &audio);
 
         if let Some(rem) = frame_budget.checked_sub(frame_start.elapsed()) {
             std::thread::sleep(rem);
@@ -165,19 +171,42 @@ fn run(engine: &mut audio::AudioEngine, shared: Arc<RwLock<Params>>) -> Result<(
     Ok(())
 }
 
-/// Drain pending key events. Returns false when the user asked to quit.
-fn pump_input(shared: &Arc<RwLock<Params>>) -> Result<bool> {
+/// What a batch of key events asked for. Most bindings mutate `Params` directly;
+/// these are the ones that live outside it.
+#[derive(Default)]
+struct Input {
+    quit: bool,
+    toggle_hud: bool,
+}
+
+/// Drain pending key events.
+fn pump_input(shared: &Arc<RwLock<Params>>) -> Result<Input> {
+    let mut input = Input::default();
     while event::poll(Duration::ZERO)? {
         let Event::Key(k) = event::read()? else { continue };
         if k.kind != KeyEventKind::Press {
             continue;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // Ctrl+C and Ctrl+Q quit; every other binding requires an unmodified key.
+        // Terminals deliver Ctrl+Space as a bare NUL and emit stray control bytes
+        // during startup negotiation, so matching a plain `Char` without checking
+        // modifiers lets those silently trigger actions — Ctrl+Space would pause.
+        if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q')) {
+            input.quit = true;
+            return Ok(input);
+        }
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+            continue;
+        }
         let mut p = shared.write();
         match k.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Ok(false),
-            KeyCode::Char('c') if ctrl => return Ok(false),
+            KeyCode::Char('q') | KeyCode::Esc => {
+                input.quit = true;
+                return Ok(input);
+            }
             KeyCode::Char(' ') => p.paused = !p.paused,
+            KeyCode::Char('h') => input.toggle_hud = true,
             KeyCode::Char('1') => p.mode = "fluid".into(),
             KeyCode::Char('2') => p.mode = "particles".into(),
             KeyCode::Char('3') => p.mode = "crt".into(),
@@ -191,7 +220,7 @@ fn pump_input(shared: &Arc<RwLock<Params>>) -> Result<bool> {
         }
         p.clamp();
     }
-    Ok(true)
+    Ok(input)
 }
 
 fn cycle(cur: &mut String, options: &[&str]) {

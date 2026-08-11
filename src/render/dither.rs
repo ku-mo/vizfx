@@ -1,17 +1,20 @@
 //! Quantization kernels — the signature look of the whole program.
 //!
-//! Everything here takes and returns **linear** RGB (matching `Canvas`), but
-//! quantizes in perceptual space: the value is gamma-encoded, the threshold is
-//! added and the result rounded to one of `levels` steps, then decoded back.
-//! Quantizing in linear light puts almost every step in the highlights and
-//! leaves the shadows a smooth ramp, which washes the pattern out completely —
-//! the banding has to be perceptually even to read as deliberate.
+//! Quantization always happens in perceptual space: quantizing in linear light
+//! puts almost every step in the highlights and leaves the shadows a smooth
+//! ramp, which washes the pattern out completely — the banding has to be
+//! perceptually even to read as deliberate.
 //!
-//! Both conversions are table lookups (`palette::Gamma` for the encode, a
+//! `Space` says which space the caller's buffer is already in. `Linear` (for
+//! raw `Canvas` data) gamma-encodes each value, quantizes, and decodes back;
+//! both conversions are table lookups (`palette::Gamma` for the encode, a
 //! `levels`-entry table for the decode, since the output can only ever be one
-//! of `levels` values), so the inner loop has no transcendental calls at all.
+//! of `levels` values), so there are no transcendental calls either way.
+//! `Perceptual` skips both — which is what the render pipeline uses, because
+//! the palette LUT has already left linear light by then.
 
 use super::palette;
+use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// Golden-ratio conjugate: adding this to the threshold each frame walks the
@@ -20,6 +23,10 @@ use std::sync::OnceLock;
 const PHI: f32 = 0.618_033_99;
 
 pub const MAX_LEVELS: usize = 64;
+/// Below this height error diffusion stays on one thread and is exactly serial.
+const MIN_PARALLEL_ROWS: usize = 256;
+/// Never cut a band thinner than this; the seams would start to show.
+const MIN_BAND_ROWS: usize = 64;
 pub const BLUE_NOISE_SIZE: usize = 64;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -60,6 +67,15 @@ impl Kernel {
     }
 }
 
+/// Which space the buffer handed to [`Ditherer::apply`] is in.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Space {
+    /// Linear light, as written by a `Canvas`. Converted in and out.
+    Linear,
+    /// Already gamma-encoded, e.g. straight out of the palette LUT.
+    Perceptual,
+}
+
 /// Plain quantization of a 0..1 value to `levels` steps. No dithering; used by
 /// the `none` kernel and by callers that just want a hard posterize.
 pub fn quantize(v: f32, levels: f32) -> f32 {
@@ -90,9 +106,12 @@ impl Matrix {
         Self { size, mask: size - 1, v }
     }
 
+    /// One wrapped row of the tile. Hoisting the row out of the pixel loop
+    /// turns the threshold fetch into a single indexed load.
     #[inline(always)]
-    fn at(&self, x: usize, y: usize) -> f32 {
-        self.v[(y & self.mask) * self.size + (x & self.mask)]
+    fn row(&self, y: usize) -> &[f32] {
+        let y = (y & self.mask) * self.size;
+        &self.v[y..y + self.size]
     }
 
     pub fn values(&self) -> &[f32] {
@@ -263,8 +282,8 @@ pub struct Ditherer {
     /// Level index → linear value. Rebuilt only when `levels` changes.
     dec: Vec<f32>,
     dec_levels: usize,
-    cur: Vec<[f32; 3]>,
-    nxt: Vec<[f32; 3]>,
+    /// Per-band error accumulators for error diffusion: (current, next) rows.
+    rows: Vec<(Vec<[f32; 3]>, Vec<[f32; 3]>)>,
 }
 
 impl Default for Ditherer {
@@ -275,14 +294,18 @@ impl Default for Ditherer {
 
 impl Ditherer {
     pub fn new() -> Self {
-        Self { dec: Vec::new(), dec_levels: 0, cur: Vec::new(), nxt: Vec::new() }
+        Self { dec: Vec::new(), dec_levels: 0, rows: Vec::new() }
     }
 
     /// Level index → linear value, rebuilt only when `levels` changes. Returned
     /// by value (moved out of `self`) so the caller can still reach the other
     /// scratch buffers; `stash` puts it back.
-    fn take_decode_table(&mut self, l: usize) -> Vec<f32> {
+    fn take_decode_table<const PERC: bool>(&mut self, l: usize) -> Vec<f32> {
         let mut dec = std::mem::take(&mut self.dec);
+        if PERC {
+            // Unused: a perceptual buffer needs no conversion back.
+            return dec;
+        }
         if self.dec_levels != l || dec.len() != l {
             dec.clear();
             dec.extend((0..l).map(|q| palette::srgb_to_linear(q as f32 / (l - 1) as f32)));
@@ -291,10 +314,11 @@ impl Ditherer {
         dec
     }
 
-    /// Quantize `buf` (w×h linear RGB) in place.
+    /// Quantize `buf` (w×h RGB, `space`) in place.
     ///
     /// `scale` widens the threshold tile (chunky pixels), `frame` advances the
     /// animated offset, and `animate` enables it.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         buf: &mut [[f32; 3]],
@@ -305,6 +329,7 @@ impl Ditherer {
         scale: f32,
         frame: u64,
         animate: bool,
+        space: Space,
     ) {
         if w == 0 || h == 0 || buf.len() < w * h {
             return;
@@ -316,20 +341,48 @@ impl Ditherer {
         };
         let step = if scale.is_finite() { scale.round().clamp(1.0, 16.0) as usize } else { 1 };
 
-        match kernel {
-            Kernel::Floyd => self.floyd(buf, w, h, l, frame, animate),
-            Kernel::None => self.ordered(buf, w, h, l, None, 1, frame, false),
-            Kernel::Bayer2 => self.ordered(buf, w, h, l, Some(bayer(1)), step, frame, animate),
-            Kernel::Bayer4 => self.ordered(buf, w, h, l, Some(bayer(2)), step, frame, animate),
-            Kernel::Bayer8 => self.ordered(buf, w, h, l, Some(bayer(3)), step, frame, animate),
-            Kernel::BlueNoise => {
-                self.ordered(buf, w, h, l, Some(blue_noise()), step, frame, animate)
+        // The space is a const generic rather than a runtime flag so the
+        // conversion collapses away entirely in the inner loop.
+        match space {
+            Space::Linear => self.dispatch::<false>(buf, w, h, kernel, l, step, frame, animate),
+            Space::Perceptual => {
+                self.dispatch::<true>(buf, w, h, kernel, l, step, frame, animate)
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ordered(
+    fn dispatch<const PERC: bool>(
+        &mut self,
+        buf: &mut [[f32; 3]],
+        w: usize,
+        h: usize,
+        kernel: Kernel,
+        l: usize,
+        step: usize,
+        frame: u64,
+        animate: bool,
+    ) {
+        match kernel {
+            Kernel::Floyd => self.floyd::<PERC>(buf, w, h, l, frame, animate),
+            Kernel::None => self.ordered::<PERC>(buf, w, h, l, None, 1, frame, false),
+            Kernel::Bayer2 => {
+                self.ordered::<PERC>(buf, w, h, l, Some(bayer(1)), step, frame, animate)
+            }
+            Kernel::Bayer4 => {
+                self.ordered::<PERC>(buf, w, h, l, Some(bayer(2)), step, frame, animate)
+            }
+            Kernel::Bayer8 => {
+                self.ordered::<PERC>(buf, w, h, l, Some(bayer(3)), step, frame, animate)
+            }
+            Kernel::BlueNoise => {
+                self.ordered::<PERC>(buf, w, h, l, Some(blue_noise()), step, frame, animate)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ordered<const PERC: bool>(
         &mut self,
         buf: &mut [[f32; 3]],
         w: usize,
@@ -341,17 +394,20 @@ impl Ditherer {
         animate: bool,
     ) {
         let lm1 = (l - 1) as f32;
+        let inv = 1.0 / lm1;
         let g = palette::gamma();
-        let dec = self.take_decode_table(l);
+        let dec = self.take_decode_table::<PERC>(l);
 
         let Some(m) = m else {
             // `none`: hard quantize, no threshold.
-            for px in buf[..w * h].iter_mut() {
-                for c in px.iter_mut() {
-                    let q = (g.encode(*c) * lm1 + 0.5).clamp(0.0, lm1) as usize;
-                    *c = dec[q.min(l - 1)];
+            buf[..w * h].par_chunks_mut(w).for_each(|row| {
+                for px in row.iter_mut() {
+                    for c in px.iter_mut() {
+                        let q = (encode_in::<PERC>(g, *c) * lm1 + 0.5).clamp(0.0, lm1) as usize;
+                        *c = decode_out::<PERC>(&dec, q.min(l - 1), inv);
+                    }
                 }
-            }
+            });
             self.dec = dec;
             return;
         };
@@ -369,33 +425,36 @@ impl Ditherer {
             (0.0, 0, 0)
         };
 
-        for y in 0..h {
-            let my = oy + y / step;
-            let row = &mut buf[y * w..y * w + w];
-            let mut mx = ox;
+        // Rows are independent for an ordered kernel, so they parallelize
+        // exactly — the output is identical to the serial version.
+        buf[..w * h].par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let mrow = m.row(oy + y / step);
+            let mut mx = ox & (m.size - 1);
             let mut sub = 0usize;
             for px in row.iter_mut() {
-                // `thr` is in units of one quantization step, zero-mean.
-                let mut t = m.at(mx, my) + phase;
+                let mut t = mrow[mx] + phase;
                 if t >= 1.0 {
                     t -= 1.0;
                 }
-                let thr = t - 0.5;
+                // The matrix is centred by subtracting 0.5 and the rounding
+                // needs +0.5 added, so the two cancel and `t` is used directly
+                // as a threshold in units of one quantization step.
+                let thr = t;
                 for c in px.iter_mut() {
-                    let q = (g.encode(*c) * lm1 + thr + 0.5).clamp(0.0, lm1) as usize;
-                    *c = dec[q.min(l - 1)];
+                    let q = (encode_in::<PERC>(g, *c) * lm1 + thr).clamp(0.0, lm1) as usize;
+                    *c = decode_out::<PERC>(&dec, q.min(l - 1), inv);
                 }
                 sub += 1;
                 if sub == step {
                     sub = 0;
-                    mx += 1;
+                    mx = (mx + 1) & (m.size - 1);
                 }
             }
-        }
+        });
         self.dec = dec;
     }
 
-    fn floyd(
+    fn floyd<const PERC: bool>(
         &mut self,
         buf: &mut [[f32; 3]],
         w: usize,
@@ -404,49 +463,112 @@ impl Ditherer {
         frame: u64,
         animate: bool,
     ) {
-        let lm1 = (l - 1) as f32;
-        let g = palette::gamma();
-        let dec = self.take_decode_table(l);
-
-        self.cur.clear();
-        self.cur.resize(w + 2, [0.0; 3]);
-        self.nxt.clear();
-        self.nxt.resize(w + 2, [0.0; 3]);
-
+        let dec = self.take_decode_table::<PERC>(l);
         // Serpentine scanning. Plain left-to-right diffusion pushes error in one
         // direction forever and grows diagonal "worms"; alternating the
         // direction each row cancels that drift. When animating, flip the
         // starting direction per frame so the residual structure moves too.
         let flip = animate && frame % 2 == 1;
 
-        for y in 0..h {
-            let l2r = (y % 2 == 0) != flip;
-            let row = &mut buf[y * w..y * w + w];
-            for i in 0..w {
-                let x = if l2r { i } else { w - 1 - i };
-                // The accumulators are offset by one so that the neighbour
-                // behind the first pixel of a row is a real slot, not a wrap.
-                let here = x + 1;
-                let (ahead, behind) = if l2r { (x + 2, x) } else { (x, x + 2) };
-                let px = &mut row[x];
-                for c in 0..3 {
-                    let e = g.encode(px[c]) * lm1 + self.cur[here][c];
-                    let q = ((e + 0.5).clamp(0.0, lm1) as usize).min(l - 1);
-                    px[c] = dec[q];
-                    // Clamping the carried error keeps a saturated region from
-                    // dumping an unbounded debt into the next one.
-                    let err = (e - q as f32).clamp(-2.0, 2.0);
-                    self.cur[ahead][c] += err * (7.0 / 16.0);
-                    self.nxt[behind][c] += err * (3.0 / 16.0);
-                    self.nxt[here][c] += err * (5.0 / 16.0);
-                    self.nxt[ahead][c] += err * (1.0 / 16.0);
-                }
-            }
-            std::mem::swap(&mut self.cur, &mut self.nxt);
-            self.nxt.fill([0.0; 3]);
+        // Error diffusion is inherently serial, so a large frame is split into
+        // horizontal bands that run concurrently. Each band starts with a clean
+        // error state, which loses the carry across one row per seam — invisible
+        // next to what the kernel is already doing, and the alternative is a
+        // 30ms serial pass. Small buffers stay exactly serial.
+        let band = if h >= MIN_PARALLEL_ROWS {
+            (h / rayon::current_num_threads().max(1)).max(MIN_BAND_ROWS)
+        } else {
+            h
+        };
+        let nbands = h.div_ceil(band);
+
+        // One pair of accumulator rows per band, kept across frames.
+        if self.rows.len() < nbands {
+            self.rows.resize_with(nbands, Default::default);
         }
+        for r in self.rows[..nbands].iter_mut() {
+            r.0.clear();
+            r.0.resize(w + 2, [0.0; 3]);
+            r.1.clear();
+            r.1.resize(w + 2, [0.0; 3]);
+        }
+
+        buf[..w * h]
+            .par_chunks_mut(w * band)
+            .zip(self.rows[..nbands].par_iter_mut())
+            .enumerate()
+            .for_each(|(bi, (chunk, rows))| {
+                floyd_band::<PERC>(chunk, w, l, &dec, flip, bi * band, rows);
+            });
         self.dec = dec;
     }
+}
+
+/// One serpentine error-diffusion band. `y0` is the band's first row in the
+/// full frame, so the serpentine parity stays continuous across bands.
+fn floyd_band<const PERC: bool>(
+    buf: &mut [[f32; 3]],
+    w: usize,
+    l: usize,
+    dec: &[f32],
+    flip: bool,
+    y0: usize,
+    rows: &mut (Vec<[f32; 3]>, Vec<[f32; 3]>),
+) {
+    let lm1 = (l - 1) as f32;
+    let inv = 1.0 / lm1;
+    let g = palette::gamma();
+    let (cur, nxt) = rows;
+    cur.fill([0.0; 3]);
+    nxt.fill([0.0; 3]);
+
+    for (y, row) in buf.chunks_mut(w).enumerate() {
+        let l2r = ((y0 + y) % 2 == 0) != flip;
+        for i in 0..w {
+            let x = if l2r { i } else { w - 1 - i };
+            // The accumulators are offset by one so that the neighbour behind
+            // the first pixel of a row is a real slot, not a wrap.
+            let here = x + 1;
+            let (ahead, behind) = if l2r { (x + 2, x) } else { (x, x + 2) };
+            let px = &mut row[x];
+            for c in 0..3 {
+                let e = encode_in::<PERC>(g, px[c]) * lm1 + cur[here][c];
+                let q = ((e + 0.5).clamp(0.0, lm1) as usize).min(l - 1);
+                px[c] = decode_out::<PERC>(dec, q, inv);
+                // Clamping the carried error keeps a saturated region from
+                // dumping an unbounded debt into the next one.
+                let err = (e - q as f32).clamp(-2.0, 2.0);
+                cur[ahead][c] += err * (7.0 / 16.0);
+                nxt[behind][c] += err * (3.0 / 16.0);
+                nxt[here][c] += err * (5.0 / 16.0);
+                nxt[ahead][c] += err * (1.0 / 16.0);
+            }
+        }
+        std::mem::swap(cur, nxt);
+        nxt.fill([0.0; 3]);
+    }
+}
+
+/// Buffer value → perceptual 0..1. Non-finite input reads as black.
+#[inline(always)]
+fn encode_in<const PERC: bool>(g: &palette::Gamma, v: f32) -> f32 {
+    if PERC {
+        if !(v > 0.0) {
+            0.0
+        } else if v >= 1.0 {
+            1.0
+        } else {
+            v
+        }
+    } else {
+        g.encode(v)
+    }
+}
+
+/// Quantized level → buffer value.
+#[inline(always)]
+fn decode_out<const PERC: bool>(dec: &[f32], q: usize, inv: f32) -> f32 {
+    if PERC { q as f32 * inv } else { dec[q] }
 }
 
 #[cfg(test)]
@@ -573,7 +695,7 @@ mod tests {
                     })
                     .collect();
                 let mut d = Ditherer::new();
-                d.apply(&mut buf, w, h, k, levels, 1.0, 0, false);
+                d.apply(&mut buf, w, h, k, levels, 1.0, 0, false, Space::Linear);
                 for (c, n) in distinct_per_channel(&buf).iter().enumerate() {
                     assert!(
                         *n <= levels as usize,
@@ -599,7 +721,7 @@ mod tests {
                 for v in [0.05f32, 0.2, 0.5, 0.8] {
                     let mut buf = vec![[v; 3]; w * h];
                     let mut d = Ditherer::new();
-                    d.apply(&mut buf, w, h, k, levels, 1.0, 0, false);
+                    d.apply(&mut buf, w, h, k, levels, 1.0, 0, false, Space::Linear);
                     let want = g.encode(v);
                     let got: f32 = buf.iter().map(|p| g.encode(p[0])).sum::<f32>() / buf.len() as f32;
                     // An ordered kernel of N cells can only express N+1 dot
@@ -640,7 +762,7 @@ mod tests {
                                 })
                                 .collect();
                             let mut d = Ditherer::new();
-                            d.apply(&mut buf, w, h, k, levels, scale, 7, animate);
+                            d.apply(&mut buf, w, h, k, levels, scale, 7, animate, Space::Linear);
                             assert!(
                                 buf.iter().all(|p| p.iter().all(|c| c.is_finite()
                                     && (0.0..=1.0).contains(c))),
@@ -664,7 +786,7 @@ mod tests {
         for k in all_kernels() {
             let mut b = buf.clone();
             let mut d = Ditherer::new();
-            d.apply(&mut b, 2, 2, k, 5.0, 1.0, 0, true);
+            d.apply(&mut b, 2, 2, k, 5.0, 1.0, 0, true, Space::Linear);
             assert!(b.iter().all(|p| p.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c))));
         }
         buf.clear();
@@ -677,8 +799,8 @@ mod tests {
             let mut a = vec![[0.42; 3]; w * h];
             let mut b = a.clone();
             let mut d = Ditherer::new();
-            d.apply(&mut a, w, h, k, 4.0, 1.0, 0, true);
-            d.apply(&mut b, w, h, k, 4.0, 1.0, 1, true);
+            d.apply(&mut a, w, h, k, 4.0, 1.0, 0, true, Space::Linear);
+            d.apply(&mut b, w, h, k, 4.0, 1.0, 1, true, Space::Linear);
             assert!(a != b, "{k:?} did not animate");
         }
     }
@@ -689,8 +811,8 @@ mod tests {
         let mut a = vec![[0.3; 3]; w * h];
         let mut b = a.clone();
         let mut d = Ditherer::new();
-        d.apply(&mut a, w, h, Kernel::Bayer8, 4.0, 1.0, 0, false);
-        d.apply(&mut b, w, h, Kernel::Bayer8, 4.0, 4.0, 0, false);
+        d.apply(&mut a, w, h, Kernel::Bayer8, 4.0, 1.0, 0, false, Space::Linear);
+        d.apply(&mut b, w, h, Kernel::Bayer8, 4.0, 4.0, 0, false, Space::Linear);
         // At scale 4 each threshold cell covers a 4×4 block, so horizontal
         // neighbours agree far more often.
         let runs = |v: &[[f32; 3]]| {
