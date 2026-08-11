@@ -120,7 +120,8 @@ pub struct ParamSpec {
    (`bayer2/4/8`, `floyd`, `blue_noise`, `none`). This is the signature look —
    quantization is what produces the banded, grainy gradients.
 5. **CRT post** (`scanlines`, `aberration`, `vignette`, `flash`).
-6. **Emit**: kitty graphics protocol, RGB frame, `a=T` direct transmit with
+6. **Emit**: kitty graphics protocol, RGB frame, shared-memory transmit (`t=s`)
+   when the terminal is local, `a=T` direct transmit otherwise, with
    double-buffered image ids so frames don't tear. Fallback: `▀` half-blocks + truecolor SGR.
 
 Dithering happens *after* palette mapping and *before* CRT post so the CRT effects
